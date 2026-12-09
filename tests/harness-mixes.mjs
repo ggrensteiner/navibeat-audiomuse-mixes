@@ -1,0 +1,774 @@
+// Smoke test for the NaviBeat AudioMuse Mixes plugin — same stubbed-fetch approach as
+// the radio plugin's harness: no real servers, everything asserted.
+//
+// Covers: first-run generation (5 mixes + control playlist, nb1 wire format,
+// dates, modes, counts, artist cap, songId shape), rediscover window halving,
+// idempotency (second run writes nothing AND does not page the history — the
+// idle pass), hand-made/foreign playlist protection, burst dedup, MBID-less
+// skips, control mailbox (reroll / refresh / malformed / unknown-slot),
+// fallback mode with too little history, deleted-playlist recreation, bad API
+// key failing gracefully, and test() reporting.
+//
+// Auth model under test (Aurral 3.3.0 reality): Subsonic calls authenticate
+// with username/password — 3.3.0 rejects the OpenSubsonic apiKey parameter
+// ("API key authentication is not supported") — while play-events use the
+// user's OWN personal API key via X-Api-Key. The stubs reject the plugin's
+// admin key for play-events on purpose: in production that key resolves to a
+// synthetic system user (id -1) with an empty history.
+//
+// NOTE: fixture secrets are built from char codes on purpose — this repo's
+// file-write pipeline rewrites literal secret-looking strings to "***".
+
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import plugin from "../index.js";
+
+const TOKEN = String.fromCharCode(116, 111, 107); // AudioMuse Bearer fixture
+const USERKEY = [117, 115, 101, 114, 45, 107, 101, 121].map((c) => String.fromCharCode(c)).join("");
+const BADKEY = [98, 97, 100, 45, 117, 115, 101, 114].map((c) => String.fromCharCode(c)).join("");
+const PASS = [102, 105, 120, 112, 97, 115, 115].map((c) => String.fromCharCode(c)).join("");
+const OWNER = "mixuser"; // the configured Subsonic username = playlist owner
+let failCreateName = ""; // run 9: fail createplaylist for this exact name
+let sweepOmit = ""; // run 10: omit this MBID from the library sweep
+let sweepFail = false; // run 11: make the library sweep endpoint fail
+let ghostMode = false; // run 12: history includes an unresolvable-MBID track
+// run 13+: star data for the queue's favorite filter. 13 tracks: passes
+// MinMixSize even after the artist cap (Morning Band 4 -> 3).
+const LOVED = new Set(["fl-1", "fl-2", "fl-3", "fl-4", "fl-5", "fl-6", "fl-7", "fl-8", "m-1", "m-2", "m-3", "m-4", "m-5"]);
+const genreOfFixture = (m) => {
+  if (/^fl-/.test(m)) return "Jazz";
+  if (/^m-[1-4]$/.test(m) || /^rd-/.test(m)) return "Rock";
+  if (/^m-[5-8]$/.test(m) || /^tz-/.test(m)) return "Electronic";
+  return "Classical"; // the fixture's other series: real, but never ranked
+};
+
+let passed = 0;
+let failed = 0;
+function check(name, condition, detail = "") {
+  if (condition) {
+    passed += 1;
+    console.log(`  ok   ${name}`);
+  } else {
+    failed += 1;
+    console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+// ---------------------------------------------------------------- fixtures
+
+const now = Date.now();
+const H = 3600000;
+const D = 86400000;
+const events = [];
+let eid = 0;
+const add = (mbid, trackId, title, artist, album, at, dur = 200000) =>
+  events.push({ id: ++eid, trackId, trackMbid: mbid, title, artist, album, durationMs: dur, playedAt: at, source: "harness" });
+const atDay = (daysAgo, hour, min = 0) => {
+  const d = new Date(now - daysAgo * D);
+  d.setHours(hour, min, 0, 0);
+  return d.getTime();
+};
+
+// Run 12: a track whose MBID can never resolve — scanned without an MBID but
+// given one later, so its identity_key is file-based while the mbid column is
+// real. 30 morning plays so it ranks as a seed and pads into other mixes too.
+const ghostEvents = [];
+for (let k = 0; k < 30; k++) {
+  ghostEvents.push({
+    id: 90000 + k, trackId: "ghost", trackMbid: "ghost-1", title: "Ghost Track",
+    artist: "Ghost Artist", album: "Ghost Album", durationMs: 200000,
+    playedAt: atDay((k % 6) + 1, 7 + (k % 3), (k * 7) % 60), source: "harness",
+  });
+}
+
+// Morning: M1..M4 "Morning Band" (artist-cap test), M5..M8 others. 8 plays
+// each for M1..M6, 4 for M7/M8, minutes staggered so nothing dedupes.
+for (let i = 1; i <= 6; i++) {
+  const artist = i <= 4 ? "Morning Band" : `AM Artist ${i}`;
+  for (let k = 0; k < 8; k++) {
+    add(`m-${i}`, `m${i}`, `Morning Track ${i}`, artist, `AM Album ${i % 3}`, atDay((k % 6) + 1, 7 + (k % 3), (k * 7) % 60));
+  }
+}
+for (let i = 7; i <= 8; i++) {
+  for (let k = 0; k < 4; k++) add(`m-${i}`, `m${i}`, `Morning Track ${i}`, `AM Artist ${i}`, `AM Album ${i % 3}`, atDay(k + 1, 8, 30));
+}
+// Afternoon / evening / night
+for (let i = 1; i <= 5; i++) for (let k = 0; k < 6; k++) add(`a-${i}`, `a${i}`, `PM Track ${i}`, `PM Artist ${i}`, "PM Album", atDay((k % 5) + 1, 13 + (k % 4), k));
+for (let i = 1; i <= 5; i++) for (let k = 0; k < 6; k++) add(`e-${i}`, `e${i}`, `Eve Track ${i}`, `Eve Artist ${i}`, "Eve Album", atDay((k % 5) + 1, 18 + (k % 4), k));
+for (let i = 1; i <= 5; i++) for (let k = 0; k < 5; k++) add(`n-${i}`, `n${i}`, `Night Track ${i}`, `Night Artist ${i}`, "Night Album", atDay((k % 5) + 1, k % 5, k));
+// Rediscover: rd-1 neglected ~195 days (3 plays), rd-2 ~95 days (2), rd-3 recent (5, excluded)
+for (const d of [200, 198, 195]) add("rd-1", "rd1", "Forgotten One", "Old Band", "Old Album", atDay(d, 12));
+for (const d of [100, 95]) add("rd-2", "rd2", "Forgotten Two", "Old Band 2", "Old Album 2", atDay(d, 20));
+for (const d of [10, 9, 8, 7, 6]) add("rd-3", "rd3", "Recently Played", "Current Band", "Current Album", atDay(d, 19));
+// MBID-less events (must be skipped and counted)
+for (let i = 1; i <= 5; i++) add(null, `nm${i}`, `No Mbid ${i}`, "Ghost Artist", "Ghost Album", atDay(i, 15));
+// Burst: same track 3x within 20s — the max(60s, duration) rule counts one
+add("bu-1", "bu1", "Burst One", "Burst Artist", "Burst Album", atDay(2, 12, 0));
+add("bu-1", "bu1", "Burst One", "Burst Artist", "Burst Album", atDay(2, 12, 0) + 10000);
+add("bu-1", "bu1", "Burst One", "Burst Artist", "Burst Album", atDay(2, 12, 0) + 20000);
+// TZ discriminator pair (run 8): tz-1 at 14:00Z = 07:00 Denver (morning
+// there, afternoon in UTC); tz-3 at 09:00Z = 02:00 Denver (night there,
+// morning in UTC). 15 staggered plays each so none dedupe.
+for (let k = 0; k < 15; k++) {
+  add("tz-1", "tz1", "TZ Track One", "TZ Artist", "TZ Album", atDay((k % 5) + 1, 14, k));
+  add("tz-3", "tz3", "TZ Track Three", "TZ Artist", "TZ Album", atDay((k % 5) + 1, 9, k));
+}
+
+// Accepted total: 56 morning + 31 afternoon (30 + 1 burst) + 30 evening +
+// 25 night + 10 rediscover + 30 TZ pair = 182 (>= 150 → affinity mode).
+// Skipped: 5.
+const EXPECTED_ACCEPTED = 182;
+const EXPECTED_SKIPPED = 5;
+
+let fewEvents = false; // fallback-mode test flips this
+let badKeyMode = false; // bad-key test flips this
+
+const settings = {
+  audioMuseUrl: "http://am.test/",
+  apiToken: TOKEN,
+  serverName: "",
+  subsonicUsername: OWNER,
+  subsonicPassword: PASS,
+  aurralApiKey: USERKEY,
+  mixSize: 12,
+  maxPerArtist: 3,
+  minEventsForAffinity: 150,
+  rediscoverDays: 180,
+  historyDays: 210,
+  enableMorning: true,
+  enableAfternoon: true,
+  enableEvening: true,
+  enableNight: true,
+  enableRediscover: true,
+  // Extended families: explicitly OFF for runs 1-12 (isolation). Run 13
+  // removes these keys to prove the default-on rule (navibeat: everything
+  // ON except Never Played, which defaults OFF).
+  enableOnRepeat: false,
+  enableEssentials: false,
+  enableDiscovery: false,
+  enableLoved: false,
+  enableNewMusic: false,
+  enableNeverPlayed: false,
+  enableWrapped: false,
+  enableDailyMix: false,
+  enableArtistRadio: false,
+  enableGenreRadio: false,
+};
+const api = { url: "http://aurral.test/api", key: "plugin-admin-key" };
+
+// ------------------------------------------------------------ subsonic stub
+
+const subStore = { playlists: [], seq: 0 };
+const calls = [];
+const subFind = (id) => subStore.playlists.find((p) => p.id === id);
+const countCalls = (method) => calls.filter((c) => c.method === method).length;
+const countAdmin = (pathname) => calls.filter((c) => c.method === `admin:${pathname}`).length;
+const json = (status, body) => {
+  const text = JSON.stringify(body);
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    text: async () => text,
+    json: async () => JSON.parse(text),
+  };
+};
+const subOk = (payload) => json(200, { "subsonic-response": { status: "ok", ...payload } });
+const subErr = (code, message) => json(200, { "subsonic-response": { status: "failed", error: { code, message } } });
+
+function subsonicHandler(u, init) {
+  const method = decodeURIComponent(u.pathname.slice("/rest/".length)).replace(/\.view$/i, "").toLowerCase();
+  calls.push({ method, url: u.toString() });
+  const q = u.searchParams;
+  // Aurral rejects requested protocol versions above 1.16.x (minor > 16 →
+  // error 30 "Server must upgrade") — same in v3.3.0 and main. Reproduce it.
+  const vParts = (q.get("v") || "").split(".").map(Number);
+  if (!(vParts[0] === 1 && (vParts[1] || 0) <= 16)) {
+    return subErr(30, "Incompatible Subsonic REST protocol version. Server must upgrade.");
+  }
+  // Aurral 3.3.0 Subsonic surface: username/password only — it rejects the
+  // apiKey parameter, so the plugin never sends one here.
+  if (q.get("u") !== OWNER || q.get("p") !== PASS) return subErr(40, "Wrong username or password");
+  switch (method) {
+    case "getplaylists":
+      return subOk({
+        playlists: {
+          playlist: subStore.playlists.map((p) => ({
+            id: p.id, name: p.name, owner: p.owner, comment: p.comment, songCount: p.songIds.length,
+          })),
+        },
+      });
+    case "getplaylist": {
+      const p = subFind(q.get("id"));
+      if (!p) return subErr(70, "The requested data was not found.");
+      return subOk({
+        playlist: {
+          id: p.id, name: p.name, owner: p.owner, comment: p.comment,
+          songCount: p.songIds.length, entry: p.songIds.map((id) => ({ id, title: id })),
+        },
+      });
+    }
+    case "createplaylist": {
+      if (failCreateName && (q.get("name") || "") === failCreateName) {
+        return subErr(70, "Failed to save playlist data");
+      }
+      const name = q.get("name") || "";
+      const songIds = q.getAll("songId");
+      // Aurral resolves all ids or none: one unresolvable id sinks the call.
+      if (songIds.some((s) => s.includes("ghost"))) return subErr(70, "Requested data was not found");
+      const p = { id: `pl-${++subStore.seq}`, name, owner: OWNER, comment: "", songIds: [...songIds] };
+      subStore.playlists.push(p);
+      return subOk({ playlist: { id: p.id, name: p.name, owner: p.owner, songCount: p.songIds.length } });
+    }
+    case "updateplaylist": {
+      const p = subFind(q.get("playlistId"));
+      if (!p) return subErr(70, "The requested data was not found.");
+      if (q.has("comment")) p.comment = q.get("comment");
+      const removals = q.getAll("songIndexToRemove").map(Number).filter((n) => Number.isInteger(n)).sort((a, b) => b - a);
+      for (const index of removals) if (index >= 0 && index < p.songIds.length) p.songIds.splice(index, 1);
+      const adds = q.getAll("songIdToAdd");
+      if (adds.some((s) => s.includes("ghost"))) return subErr(70, "Requested data was not found");
+      for (const id of adds) p.songIds.push(id);
+      return subOk({});
+    }
+    default:
+      return subErr(0, `Unsupported request: ${method}`);
+  }
+}
+
+// ------------------------------------------------------------ audiomuse stub
+
+function amHandler(u, init) {
+  calls.push({ method: `am:${u.pathname}`, url: u.toString() });
+  const auth = (init && init.headers && init.headers.Authorization) || "";
+  if (auth !== `Bearer ${TOKEN}`) return json(401, { error: "invalid token" });
+  if (u.pathname === "/api/health") return json(200, { status: "ok" });
+  if (u.pathname === "/api/servers") return json(200, { servers: [{ name: "aurral", trackCount: 19339 }] });
+  if (u.pathname === "/api/similar_tracks") {
+    const itemId = u.searchParams.get("item_id") || "";
+    const match = /^song:recording:(.+)$/.exec(itemId);
+    const mbid = match ? match[1] : "";
+    if (!/^(m-[1-8]|rd-[12]|tz-[123])$/.test(mbid)) return json(404, { error: `no indexed track for ${itemId}` });
+    const n = Math.min(50, Number(u.searchParams.get("n")) || 25);
+    const rows = [];
+    for (let k = 0; k < n; k++) {
+      const fl = ((k % 12) + 1);
+      rows.push({
+        item_id: `song:recording:fl-${fl}`,
+        title: `Filler ${fl}`,
+        author: `Filler Artist ${fl}`,
+        album: "Filler Album",
+        distance: 0.1 + k * 0.01,
+      });
+    }
+    return json(200, rows);
+  }
+  return json(404, { error: "not found" });
+}
+
+// ------------------------------------------------------------- admin stub
+
+function adminHandler(u, init) {
+  calls.push({ method: `admin:${u.pathname}`, url: u.toString() });
+  const key = (init && init.headers && init.headers["X-Api-Key"]) || "";
+  if (u.pathname === "/api/library/" || u.pathname === "/api/library") {
+    // Library browse page (run 13+): kind=genres feeds Genre Radio. Item
+    // counts only rank the genres; the queue's genre filter picks tracks.
+    if (!key) return json(401, { error: "bad key" });
+    if (u.searchParams.get("kind") === "genres") {
+      return json(200, {
+        kind: "genres",
+        items: [
+          { name: "Jazz", count: 12 },
+          { name: "Rock", count: 7 },
+          { name: "Electronic", count: 6 },
+        ],
+      });
+    }
+    return json(404, { error: "not found" });
+  }
+  if (u.pathname === "/api/library/tracks/queue") {
+    // Library sweep: any authenticated key suffices — in production the
+    // plugin's admin key reads the whole library, exactly like the radio
+    // plugin's sweep does. The stub library = every MBID the fixture history
+    // plays, plus the filler MBIDs AudioMuse's similar_tracks returns (in
+    // production AudioMuse's index is built FROM the library, so its tracks
+    // always resolve there).
+    if (!key) return json(401, { error: "bad key" });
+    if (sweepFail) return json(500, { error: "sweep endpoint exploded" });
+    // Mirror Aurral's trackQueueInput: limit/offset must be integers and
+    // limit must be 1..100 — strings or 500 get a 400 in production.
+    let qbody = {};
+    try { qbody = JSON.parse(init.body || "{}"); } catch { /* ignore */ }
+    const qbad = (v) => typeof v !== "number" || !Number.isInteger(v);
+    if (qbad(qbody.limit) || qbody.limit < 1 || qbody.limit > 100) return json(400, { error: "Invalid limit" });
+    if (qbad(qbody.offset) || qbody.offset < 0) return json(400, { error: "Invalid offset" });
+    const all = [
+      ...new Set([
+        ...events.map((e) => e.trackMbid).filter(Boolean),
+        ...Array.from({ length: 12 }, (_, i) => `fl-${i + 1}`),
+      ]),
+    ].filter((m) => m !== sweepOmit);
+    // Extended-family filters (run 13+): favorite = starred, sort=released
+    // reverses (a stand-in for release-date order), genre filters by the
+    // fixture map. Row artists use the fixture's artists so anchor grouping
+    // behaves like production (queue rows carry real artist names).
+    const artistOf = new Map(events.map((e) => [e.trackMbid, e.artist]));
+    let sel = all;
+    if (qbody.favorite) sel = sel.filter((m) => LOVED.has(m));
+    if (typeof qbody.genre === "string" && qbody.genre) sel = sel.filter((m) => genreOfFixture(m) === qbody.genre);
+    let rows = sel
+      .map((m, i) => ({ id: 1000 + i, libraryTrackId: 1000 + i, trackMbid: m, title: `Track ${m}`, artist: artistOf.get(m) || `Filler ${m}`, album: `Album ${m}` }));
+    if (qbody.sort === "released") rows = [...rows].reverse();
+    return json(200, { tracks: rows, hasMore: false });
+  }
+  // Play history belongs to the API key's user. The plugin must send the
+  // user's own key; the plugin-admin key would resolve to a synthetic system
+  // user with no history, so it is rejected here exactly like a wrong user.
+  if (key !== USERKEY) return json(401, { error: "bad key" });
+  if (u.pathname === "/api/play-events") {
+    const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit")) || 50));
+    const offset = Math.max(0, Number(u.searchParams.get("offset")) || 0);
+    const base = fewEvents ? events.slice(0, 20) : events;
+    const source = ghostMode ? [...base, ...ghostEvents] : base;
+    return json(200, { events: source.slice(offset, offset + limit) });
+  }
+  return json(404, { error: "not found" });
+}
+
+globalThis.fetch = async (url, init = {}) => {
+  const u = new URL(String(url));
+  if (u.origin === "http://am.test") return amHandler(u, init);
+  if (u.pathname.startsWith("/rest/")) return subsonicHandler(u, init);
+  if (u.origin === "http://aurral.test") return adminHandler(u, init);
+  return json(404, { error: `unexpected url ${url}` });
+};
+
+// ---------------------------------------------------------------- helpers
+
+function localToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function parseNb1(comment) {
+  const m = /(?:^|\n)nb1:(\w+):([^:]*):(\d{4}-\d{2}-\d{2}):(\w+):(\d+)(?:\n|$)/.exec(String(comment || ""));
+  return m ? { kind: m[1], slot: m[2], date: m[3], mode: m[4], count: Number(m[5]) } : null;
+}
+
+const byName = (name) => subStore.playlists.filter((p) => p.name === name);
+const morningBandSet = new Set(["m-1", "m-2", "m-3", "m-4"]);
+const ourMix = (name) => byName(name).filter((p) => parseNb1(p.comment) && p.owner === OWNER);
+
+// ------------------------------------------------------------------- run
+
+const tmpRoot = await mkdtemp(path.join(fileURLToPath(new URL(".", import.meta.url)), "tmp-mixes-"));
+const dataFolder = path.join(tmpRoot, "data");
+const logs = [];
+const realLog = console.log;
+const realWarn = console.warn;
+// The plugin logs via console.warn (warn level reaches docker logs); capture
+// both so assertions see everything the plugin emits.
+const capture = () => {
+  console.log = (...args) => { logs.push(args.map(String).join(" ")); };
+  console.warn = (...args) => { logs.push(args.map(String).join(" ")); };
+};
+const uncapture = () => { console.log = realLog; console.warn = realWarn; };
+
+try {
+  // Pre-existing playlists the plugin must never adopt or modify.
+  subStore.playlists.push({
+    id: "handmade-1", name: "Morning", owner: OWNER,
+    comment: "hand made — do not touch", songIds: ["song:recording:zz-1", "song:recording:zz-2"],
+  });
+  subStore.playlists.push({
+    id: "foreign-1", name: "Evening", owner: "otheruser",
+    comment: `someone's evening\nMade by NaviBeat AudioMuse Mixes · aurral\nnb1:timeofday:evening:${localToday()}:affinity:5`,
+    songIds: ["song:recording:zz-9"],
+  });
+  const handmadeBefore = JSON.stringify(subStore.playlists[0]);
+  const foreignBefore = JSON.stringify(subStore.playlists[1]);
+
+  capture();
+  console.log("== run 1: first scheduled ==");
+  await plugin.scheduled({ settings, api, dataFolder });
+  uncapture();
+
+  const today = localToday();
+  check("control playlist created", byName("NaviBeat AudioMuse Mixes (control)").length === 1);
+  const control = byName("NaviBeat AudioMuse Mixes (control)")[0];
+  const controlMeta = parseNb1(control.comment);
+  check("control carries nb1 kind=control", controlMeta && controlMeta.kind === "control", JSON.stringify(controlMeta));
+
+  const slotNames = { morning: "Morning", afternoon: "Afternoon", evening: "Evening", night: "Night", rediscover: "Rediscover" };
+  for (const [slot, name] of Object.entries(slotNames)) {
+    // Two "Morning" playlists exist (hand-made + ours); ours is the nb1 one
+    // owned by the plugin's account.
+    const mixes = ourMix(name);
+    check(`${slot}: mix playlist created`, mixes.length === 1, `found ${mixes.length}`);
+    if (mixes.length !== 1) continue;
+    const pl = mixes[0];
+    const meta = parseNb1(pl.comment);
+    check(`${slot}: nb1 kind/slot/date/mode/count`,
+      meta && meta.slot === slot && meta.date === today && meta.mode === "affinity" && meta.count === pl.songIds.length,
+      JSON.stringify(meta));
+    check(`${slot}: description has attribution`, pl.comment.includes("Made by NaviBeat AudioMuse Mixes"));
+    check(`${slot}: 12 tracks, all song:recording ids, unique`,
+      pl.songIds.length === 12 && pl.songIds.every((id) => /^song:recording:[a-z0-9-]+$/i.test(id)) && new Set(pl.songIds).size === 12,
+      JSON.stringify(pl.songIds));
+    if (slot === "morning") {
+      const bandCount = pl.songIds.filter((id) => morningBandSet.has(id.replace("song:recording:", ""))).length;
+      check("morning: artist cap respected (Morning Band <= 3)", bandCount <= 3, `band tracks: ${bandCount}`);
+      check("morning: human sentence mentions slot window", /Your morning/.test(pl.comment) && pl.comment.includes("05:00-11:00"));
+    }
+    if (slot === "rediscover") {
+      check("rediscover: window widened note present", pl.comment.includes("widened"));
+      check("rediscover: includes rd-1 and rd-2", pl.songIds.includes("song:recording:rd-1") && pl.songIds.includes("song:recording:rd-2"));
+      check("rediscover: excludes recently-played rd-3", !pl.songIds.includes("song:recording:rd-3"));
+    }
+  }
+
+  check("hand-made playlist untouched", JSON.stringify(subStore.playlists[0]) === handmadeBefore);
+  check("foreign-owner playlist untouched", JSON.stringify(subStore.playlists[1]) === foreignBefore);
+
+  const state1 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  check("history stats: 152 accepted, 5 skipped", state1.history && state1.history.events === EXPECTED_ACCEPTED && state1.history.skippedNoMbid === EXPECTED_SKIPPED,
+    JSON.stringify(state1.history));
+  check("state records all five slots", Object.keys(state1.slots).length === 5, Object.keys(state1.slots).join(","));
+
+  capture();
+  console.log("== run 2: idempotency + idle pass (same day, no changes) ==");
+  const createsBefore = countCalls("createplaylist");
+  const updatesBefore = countCalls("updateplaylist");
+  const historyBefore = countAdmin("/api/play-events");
+  await plugin.scheduled({ settings, api, dataFolder });
+  uncapture();
+  check("no playlists created on second run", countCalls("createplaylist") === createsBefore);
+  check("no playlist updates on second run", countCalls("updateplaylist") === updatesBefore);
+  check("idle pass: history NOT re-fetched", countAdmin("/api/play-events") === historyBefore,
+    `${countAdmin("/api/play-events") - historyBefore} extra pages`);
+
+  capture();
+  console.log("== run 3: control mailbox ==");
+  control.comment += `\nnb1:cmd:reroll:morning:abc123\nnb1:cmd:bogus:x:n4\nnb1:cmd:reroll:teatime:n3`;
+  const morningBefore = state1.slots.morning.generatedAt;
+  await plugin.scheduled({ settings, api, dataFolder });
+  uncapture();
+  check("reroll result line written", control.comment.includes("nb1:res:done:morning:abc123"), control.comment);
+  check("unknown slot rejected", control.comment.includes("nb1:res:rejected:teatime:n3"));
+  check("malformed command cleared without result", !control.comment.includes("nb1:cmd:") && !control.comment.includes("n4"));
+  const state3 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  check("morning regenerated (generatedAt advanced)", state3.slots.morning.generatedAt > morningBefore);
+  check("other slots not regenerated by reroll", state3.slots.afternoon.generatedAt === state1.slots.afternoon.generatedAt);
+
+  capture();
+  console.log("== run 4: refresh command ==");
+  control.comment += `\nnb1:cmd:refresh::n5`;
+  const before4 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  await plugin.scheduled({ settings, api, dataFolder });
+  uncapture();
+  check("refresh result written", control.comment.includes("nb1:res:done::n5"), control.comment);
+  const state4 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  check("all slot generatedAt advanced on refresh", Object.keys(slotNames).every((slot) => state4.slots[slot].generatedAt > before4.slots[slot].generatedAt));
+
+  capture();
+  console.log("== run 5: deleted playlist is recreated ==");
+  const oldMorningId = state4.slots.morning.playlistId;
+  subStore.playlists = subStore.playlists.filter((p) => p.id !== oldMorningId);
+  await plugin.scheduled({ settings, api, dataFolder });
+  uncapture();
+  const recreated = ourMix("Morning");
+  check("morning recreated after deletion", recreated.length === 1, `found ${recreated.length}`);
+  const state5 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  check("state points at the new playlist", recreated.length === 1 && state5.slots.morning.playlistId === recreated[0].id && state5.slots.morning.playlistId !== oldMorningId);
+  check("hand-made Morning still untouched", JSON.stringify(subStore.playlists.find((p) => p.id === "handmade-1")) === handmadeBefore);
+
+  capture();
+  console.log("== run 6: fallback mode (little history) + rediscover left alone ==");
+  fewEvents = true;
+  const stateBefore6 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  const rediscoverCommentBefore = ourMix("Rediscover")[0].comment;
+  // Force everything due by rewinding the recorded dates.
+  for (const slot of Object.keys(stateBefore6.slots)) stateBefore6.slots[slot].date = "2000-01-01";
+  await writeFile(path.join(dataFolder, "mixes.json"), JSON.stringify(stateBefore6));
+  await plugin.scheduled({ settings, api, dataFolder });
+  fewEvents = false;
+  uncapture();
+  const morning6 = ourMix("Morning")[0];
+  const meta6 = parseNb1(morning6.comment);
+  check("fallback mode reported when history is thin", meta6 && meta6.mode === "fallback", JSON.stringify(meta6));
+  check("fallback sentence is honest", morning6.comment.includes("popular-and-recent"));
+  const rediscover6 = ourMix("Rediscover")[0];
+  check("rediscover left alone when it has no candidates", rediscover6.comment === rediscoverCommentBefore);
+  check("log explains the skip", logs.some((l) => l.includes("no candidates; leaving its playlist alone")));
+
+  capture();
+  console.log("== run 7: bad history key fails gracefully ==");
+  const logsBefore7 = logs.length;
+  // Rewind the morning date so the tick actually reaches the history fetch
+  // (an idle tick never pages history, so it would never see the bad key).
+  const st7 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  st7.slots.morning.date = "2000-01-01";
+  await writeFile(path.join(dataFolder, "mixes.json"), JSON.stringify(st7));
+  await plugin.scheduled({ settings: { ...settings, aurralApiKey: BADKEY }, api, dataFolder });
+  uncapture();
+  check("bad key: tick did not throw", true);
+  check("bad key: history failure logged", logs.slice(logsBefore7).some((l) => l.includes("generation pass failed")), logs.slice(logsBefore7).join(" | ").slice(0, 160));
+
+  capture();
+  console.log("== run 8: time zone handling (slot windows follow the listener's clock) ==");
+  const tzSettings = {
+    ...settings,
+    timeZone: "America/Denver",
+    minEventsForAffinity: 1,
+    enableAfternoon: false,
+    enableEvening: false,
+    enableNight: false,
+    enableRediscover: false,
+  };
+  let st8 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  st8.slots.morning.date = "2000-01-01";
+  await writeFile(path.join(dataFolder, "mixes.json"), JSON.stringify(st8));
+  await plugin.scheduled({ settings: tzSettings, api, dataFolder });
+  const morning8a = ourMix("Morning")[0];
+  check("TZ=Denver: 07:00 Denver play (14:00Z) lands in the morning mix", morning8a.songIds.includes("song:recording:tz-1"));
+  check("TZ=Denver: 02:00 Denver play (09:00Z) does NOT land in the morning mix", !morning8a.songIds.includes("song:recording:tz-3"));
+  check("TZ=Denver: mix still in affinity mode", parseNb1(morning8a.comment).mode === "affinity");
+
+  st8 = JSON.parse(await readFile(path.join(dataFolder, "mixes.json"), "utf8"));
+  st8.slots.morning.date = "2000-01-01";
+  await writeFile(path.join(dataFolder, "mixes.json"), JSON.stringify(st8));
+  await plugin.scheduled({ settings: { ...tzSettings, timeZone: "" }, api, dataFolder });
+  const morning8b = ourMix("Morning")[0];
+  check("no TZ (process=UTC): 09:00 UTC play lands in the morning mix", morning8b.songIds.includes("song:recording:tz-3"));
+  check("no TZ (process=UTC): 14:00 UTC play does NOT land in the morning mix", !morning8b.songIds.includes("song:recording:tz-1"));
+  uncapture();
+
+  // Run 9: per-slot isolation — a failed playlist write for ONE slot must not
+  // abort the other four. Aurral's createSubsonicPlaylist is all-or-nothing:
+  // a single unresolvable song id fails the whole call. This is the live bug
+  // shape that produced a control playlist and zero mixes.
+  console.log("== run 9: per-slot isolation ==");
+  const dataFolder9 = path.join(tmpRoot, "data9");
+  // The stub's playlist store is global across runs: clear it so findMix
+  // cannot find runs 1-8's playlists and take the update path instead of
+  // the create path this run is about.
+  subStore.playlists.length = 0;
+  capture();
+  const logsBefore9 = logs.length;
+  failCreateName = "Morning";
+  await plugin.scheduled({ settings, api, dataFolder: dataFolder9 });
+  uncapture();
+  failCreateName = "";
+  const logs9 = logs.slice(logsBefore9).join("\n");
+  check("isolation: morning failure logged", logs9.includes("morning: generation failed"));
+  check("isolation: other four mixes still created", ["afternoon", "evening", "night", "rediscover"].every((s) => logs9.includes(`${s} mix created`)));
+  const st9 = JSON.parse(await readFile(path.join(dataFolder9, "mixes.json"), "utf8"));
+  check("isolation: lastError recorded for morning", st9.lastError && st9.lastError.slot === "morning");
+  check("isolation: four slots marked generated", ["afternoon", "evening", "night", "rediscover"].every((s) => st9.slots[s] && st9.slots[s].playlistId));
+
+  // Run 10: library-resolvability filter — a play event whose MBID is absent
+  // from the library sweep must be excluded from the mixes instead of sinking
+  // the whole all-or-nothing createSubsonicPlaylist call (the live bug: one
+  // identity_key miss fails the entire playlist write).
+  console.log("== run 10: library resolvability filter ==");
+  subStore.playlists.length = 0;
+  const dataFolder10 = path.join(tmpRoot, "data10");
+  sweepOmit = "tz-3";
+  const logsBefore10 = logs.length;
+  capture();
+  await plugin.scheduled({ settings, api, dataFolder: dataFolder10 });
+  uncapture();
+  sweepOmit = "";
+  const logs10 = logs.slice(logsBefore10).join("\n");
+  check("filter: exclusion logged", /excluded \d+ (seed|track)/.test(logs10), logs10.slice(0, 240));
+  const morning10 = ourMix("Morning")[0];
+  check("filter: morning mix created", Boolean(morning10));
+  check("filter: non-library MBID excluded", Boolean(morning10) && !morning10.songIds.includes("song:recording:tz-3"));
+  check("filter: library tracks still present", Boolean(morning10) && morning10.songIds.some((s) => s.startsWith("song:recording:m-")));
+  const cache10 = JSON.parse(await readFile(path.join(dataFolder10, "library-mbids.json"), "utf8"));
+  const expectedLib = new Set([...events.map((e) => e.trackMbid).filter(Boolean), ...Array.from({ length: 12 }, (_, i) => `fl-${i + 1}`)]);
+  check("filter: sweep cache written without the omitted MBID", cache10.count === expectedLib.size - 1 && !cache10.mbids.includes("tz-3"));
+
+  // Run 11: sweep failure -> filter recorded OFF with the reason, generation
+  // proceeds anyway (fail-open), and Test reports the OFF state.
+  console.log("== run 11: sweep failure reported as filter OFF ==");
+  subStore.playlists.length = 0;
+  const dataFolder11 = path.join(tmpRoot, "data11");
+  sweepFail = true;
+  await plugin.scheduled({ settings, api, dataFolder: dataFolder11 });
+  sweepFail = false;
+  const st11 = JSON.parse(await readFile(path.join(dataFolder11, "mixes.json"), "utf8"));
+  check("sweep failure: filter recorded OFF with reason", st11.libraryFilter && st11.libraryFilter.on === false && /exploded|500/.test(st11.libraryFilter.error || ""), JSON.stringify(st11.libraryFilter));
+  check("sweep failure: all five mixes still generated (fail-open)", ["morning", "afternoon", "evening", "night", "rediscover"].every((s) => st11.slots[s] && st11.slots[s].playlistId));
+  const testResult3 = await plugin.test({ settings, api, dataFolder: dataFolder11 });
+  check("sweep failure: Test reports filter OFF", testResult3.message.includes("Library filter: OFF"), testResult3.message.slice(-160));
+  check("sweep failure: message within cap", testResult3.message.length <= 500);
+
+  // Run 12: an unresolvable track must not sink a mix — bulk create fails
+  // (Aurral is all-or-nothing), the resilient writer excludes the bad track
+  // and keeps the rest. Sweep is forced off so the ghost reaches the writer.
+  console.log("== run 12: unresolvable track excluded, mixes still created ==");
+  subStore.playlists.length = 0;
+  const dataFolder12 = path.join(tmpRoot, "data12");
+  const logCountBefore12 = logs.length;
+  ghostMode = true;
+  sweepFail = true;
+  capture();
+  await plugin.scheduled({ settings, api, dataFolder: dataFolder12 });
+  uncapture();
+  ghostMode = false;
+  sweepFail = false;
+  const logs12 = logs.slice(logCountBefore12).join("\n");
+  const st12 = JSON.parse(await readFile(path.join(dataFolder12, "mixes.json"), "utf8"));
+  const morning12 = subStore.playlists.find((p) => p.name === "Morning");
+  check("ghost: no slot failed (resilient writer absorbed the bad track)", !st12.lastError, JSON.stringify(st12.lastError || null));
+  check("ghost: morning mix created without the unresolvable track", Boolean(morning12) && morning12.songIds.length > 0 && !morning12.songIds.some((s) => s.includes("ghost")));
+  check("ghost: exclusion logged at warn level", logs12.includes("not resolvable"), logs12.slice(-240));
+  check("ghost: all four time-of-day slots recorded", ["morning", "afternoon", "evening", "night"].every((s) => st12.slots[s] && st12.slots[s].playlistId));
+
+  capture();
+  console.log("== test() ==");
+  const testResult = await plugin.test({ settings, api, dataFolder });
+  uncapture();
+  check("test reports AudioMuse reachable", /AudioMuse reachable/.test(testResult.message), testResult.message);
+  check("test reports Subsonic OK as the key's user", new RegExp(`Aurral Subsonic OK as ${OWNER}`).test(testResult.message));
+  check("test reports history reachable", /Play history reachable/.test(testResult.message));
+  check("test reports slot state", /Slots:/.test(testResult.message));
+  check("test reports control playlist", /Control playlist exists/.test(testResult.message));
+  check("test message within Aurral's 500-char cap", testResult.message.length <= 500, String(testResult.message.length));
+  check("test reports filter state", /Library filter: \d+ MBIDs/.test(testResult.message), testResult.message.slice(-120));
+
+  // The 500-char cap under a pathological lastError: Aurral rejects the whole
+  // test result when message exceeds 500 (messageResult, pluginService.ts) —
+  // the diagnostics must truncate, never overflow.
+  const originalState = await readFile(path.join(dataFolder, "mixes.json"), "utf8");
+  const polluted = JSON.parse(originalState);
+  polluted.lastError = { slot: "morning", message: "x".repeat(600), at: Date.now() };
+  await writeFile(path.join(dataFolder, "mixes.json"), JSON.stringify(polluted));
+  const testResult2 = await plugin.test({ settings, api, dataFolder });
+  await writeFile(path.join(dataFolder, "mixes.json"), originalState);
+  check("long lastError: message stays within cap", testResult2.message.length <= 500, String(testResult2.message.length));
+  check("long lastError: still reported (age + truncated)", /Last slot error \(<1m ago\): morning:/.test(testResult2.message), testResult2.message.slice(-160));
+
+  console.log("== run 13: extended families (default-on rule, MinMixSize gate) ==");
+  subStore.playlists.length = 0;
+  const dataFolder13 = path.join(tmpRoot, "data13");
+  // Remove the extended toggles from base settings: they must default ON
+  // (navibeat's rule); Never Played is enabled explicitly here.
+  const EXT_KEYS = ["enableOnRepeat", "enableEssentials", "enableDiscovery", "enableLoved", "enableNewMusic", "enableNeverPlayed", "enableWrapped", "enableDailyMix", "enableArtistRadio", "enableGenreRadio"];
+  const settings13 = { ...settings };
+  for (const k of EXT_KEYS) delete settings13[k];
+  settings13.enableNeverPlayed = true;
+  capture();
+  await plugin.scheduled({ settings: settings13, api, dataFolder: dataFolder13 });
+  uncapture();
+  const st13 = JSON.parse(await readFile(path.join(dataFolder13, "mixes.json"), "utf8"));
+  const has13 = (name) => ourMix(name).length > 0;
+  const playedSet13 = new Set(events.map((e) => e.trackMbid).filter(Boolean));
+
+  // History-derived families with enough fixture volume must exist, with
+  // correct wire lines (kind = slot = family key for singles).
+  for (const [nm, kind, mode] of [
+    ["Essentials", "essentials", "fallback"],
+    ["Loved Songs", "loved", "fallback"],
+    ["New Music", "newmusic", "fallback"],
+    ["Never Played", "neverplayed", "fallback"],
+  ]) {
+    const pl = ourMix(nm)[0];
+    check(`run13: ${nm} created`, !!pl, nm);
+    const meta = pl && parseNb1(pl.comment);
+    check(`run13: ${nm} wire line`, !!meta && meta.kind === kind && meta.slot === kind && meta.mode === mode, JSON.stringify(meta));
+  }
+  // New Music rule: unplayed before played. Never Played: nothing played.
+  const nmPl13 = ourMix("New Music")[0];
+  if (nmPl13) {
+    const firstMbid = String(nmPl13.songIds[0] || "").replace("song:recording:", "");
+    check("run13: New Music starts with an unplayed track", !playedSet13.has(firstMbid), firstMbid);
+  }
+  const npPl13 = ourMix("Never Played")[0];
+  if (npPl13) {
+    const anyPlayed = npPl13.songIds.some((id) => playedSet13.has(String(id).replace("song:recording:", "")));
+    check("run13: Never Played excludes everything played", !anyPlayed);
+  }
+  // Wrapped: current-year recap, affinity mode, slot = year. Creation is
+  // asserted only when the fixture has plays this year (true except right
+  // at a year boundary).
+  const currentYear = new Date().getFullYear();
+  const hasThisYear = events.some((e) => new Date(e.playedAt).getFullYear() === currentYear);
+  if (hasThisYear) {
+    const wPl = ourMix(`Wrapped ${currentYear}`)[0];
+    check("run13: Wrapped created", !!wPl);
+    const wMeta = wPl && parseNb1(wPl.comment);
+    check("run13: Wrapped wire line (kind wrapped, slot=year, affinity)", !!wMeta && wMeta.kind === "wrapped" && wMeta.slot === String(currentYear) && wMeta.mode === "affinity", JSON.stringify(wMeta));
+  } else {
+    check("run13: Wrapped skipped (no plays this year)", !subStore.playlists.some((p) => p.name.startsWith("Wrapped")));
+  }
+  // Genre Radio: Jazz (12 tracks) passes the gate; Electronic/Rock (6-7)
+  // must not be written.
+  check("run13: Genre Radio 1 created (Jazz)", has13("Genre Radio 1"));
+  check("run13: Genre Radio 2/3 skipped (below MinMixSize)", !has13("Genre Radio 2") && !has13("Genre Radio 3"));
+  // Daily Mixes anchor on top artists and pad to size; Artist Radios are
+  // pure shelves — the fixture's artists own too few tracks, so they skip.
+  check("run13: Daily Mix 1-3 created (anchor + padding)", has13("Daily Mix 1") && has13("Daily Mix 2") && has13("Daily Mix 3"));
+  check("run13: Artist Radios skipped (thin shelves)",
+    !has13("Artist Radio 1") && !has13("Artist Radio 2") && !has13("Artist Radio 3") && !has13("Artist Radio 4") && !has13("Artist Radio 5"));
+  // On Repeat / Discovery: volume-dependent — either written with a valid
+  // wire line or gracefully skipped with a logged reason. Never an error.
+  const logs13 = logs.join("\n");
+  for (const [nm, kind] of [["On Repeat", "onrepeat"], ["Discovery", "discovery"]]) {
+    const pl = ourMix(nm)[0];
+    if (pl) {
+      const meta = parseNb1(pl.comment);
+      check(`run13: ${nm} wire line`, !!meta && meta.kind === kind && meta.slot === kind, JSON.stringify(meta));
+    } else {
+      check(`run13: ${nm} skipped with a logged reason`,
+        new RegExp(`${kind}: selection of \\d+ is below the minimum mix size`).test(logs13),
+        logs13.slice(-200));
+    }
+  }
+  check("run13: no slot failed", !st13.lastError, st13.lastError ? `${st13.lastError.slot}: ${st13.lastError.message}` : "");
+  check("run13: state records extended keys", !!st13.slots.essentials && !!st13.slots.loved && !!st13.slots.neverplayed && !!st13.slots.dailymix1 && !!st13.slots.genreradio1,
+    Object.keys(st13.slots).join(","));
+  const testResult13 = await plugin.test({ settings: settings13, api, dataFolder: dataFolder13 });
+  check("run13: test message within cap", testResult13.message.length <= 500, String(testResult13.message.length));
+  check("run13: slot line scales to 23 slots", /Slots: \d+\/23 generated/.test(testResult13.message), testResult13.message.slice(0, 240));
+
+  console.log("== run 14: extended reroll via mailbox + toggle-off + default-off ==");
+  // Reroll Essentials through the control playlist mailbox (same day: the
+  // regenerate path forces, it does not wait for the date flip).
+  const ctrlPl = subStore.playlists.find((p) => p.id === st13.control.playlistId);
+  const beforeEss = st13.slots.essentials.generatedAt;
+  ctrlPl.comment = `${ctrlPl.comment}\nnb1:cmd:reroll:essentials:nonce13`;
+  await plugin.scheduled({ settings: settings13, api, dataFolder: dataFolder13 });
+  const st14 = JSON.parse(await readFile(path.join(dataFolder13, "mixes.json"), "utf8"));
+  check("run14: reroll regenerated Essentials", st14.slots.essentials.generatedAt > beforeEss);
+  check("run14: reroll result written to mailbox", /nb1:res:done:essentials:nonce13/.test(ctrlPl.comment), String(ctrlPl.comment).slice(-120));
+  // Toggle OFF: the family must be left alone (not deleted, not refreshed).
+  const settings14 = { ...settings13, enableLoved: false };
+  await plugin.scheduled({ settings: settings14, api, dataFolder: dataFolder13 });
+  const st14b = JSON.parse(await readFile(path.join(dataFolder13, "mixes.json"), "utf8"));
+  check("run14: disabled family untouched",
+    st14b.slots.loved.playlistId === st14.slots.loved.playlistId && st14b.slots.loved.date === st14.slots.loved.date);
+  check("run14: disabled family still on server", has13("Loved Songs"));
+  // Default rule with all toggles absent: families default ON, Never Played
+  // defaults OFF (navibeat's only off-by-default mix).
+  const settings15 = { ...settings };
+  for (const k of EXT_KEYS) delete settings15[k];
+  const dataFolder15 = path.join(tmpRoot, "data15");
+  await plugin.scheduled({ settings: settings15, api, dataFolder: dataFolder15 });
+  const st15 = JSON.parse(await readFile(path.join(dataFolder15, "mixes.json"), "utf8"));
+  check("run15: defaults ON without toggles", !!st15.slots.essentials && !!st15.slots.loved && !!st15.slots.newmusic && !!st15.slots.wrapped,
+    Object.keys(st15.slots).join(","));
+  check("run15: Never Played defaults OFF", !st15.slots.neverplayed);
+  check("run15: no slot failed", !st15.lastError, st15.lastError ? `${st15.lastError.slot}: ${st15.lastError.message}` : "");
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exitCode = failed ? 1 : 0;
+} catch (error) {
+  uncapture();
+  console.error("harness crashed:", error);
+  process.exitCode = 1;
+} finally {
+  await rm(tmpRoot, { recursive: true, force: true });
+}

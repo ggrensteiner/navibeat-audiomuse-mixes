@@ -1,0 +1,228 @@
+# NaviBeat AudioMuse Mixes — for Aurral
+
+Scheduled, NaviBeat-compatible playlists generated from your listening history
+and filled with [AudioMuse-AI](https://github.com/NeptuneHub/AudioMuse-AI)
+sonic similarity — for [Aurral](https://github.com/lklynet/aurral), with no
+Navidrome anywhere in the loop. AudioMuse analyzes Aurral directly through its
+Subsonic/OpenSubsonic API (the "navidrome" server type in AudioMuse is a
+generic OpenSubsonic client since AudioMuse-AI v3.2.0).
+
+**Companion plugin:** [AudioMuse Sonic Radio](https://github.com/ggrensteiner/audiomuse-radio)
+— the same AudioMuse brain, powering Aurral's per-song radio. Separate repos,
+separate plugins; both talk to the same AudioMuse server and share no code.
+
+This is a GPL-3.0-or-later derivative of
+[navibeat-mixes](https://github.com/nenadjokic/navibeat-mixes) by Nenad Jokic:
+the slot model, selection rules, and `nb1:` wire format are adapted from there,
+with attribution in the source headers. Zero dependencies (Node builtins +
+global `fetch`); no secrets outside Aurral's encrypted plugin settings.
+
+## What you get
+
+Fifteen mix families plus a control playlist, each family with its own
+on/off toggle in the plugin settings (navibeat's switch names):
+
+| Family | Count | Default | Data path | Selection |
+|---|---|---|---|---|
+| Morning / Afternoon / Evening / Night | 4 | on | hour-of-day histogram | slot windows 05–11 / 11–17 / 17–23 / 23–05, AudioMuse-filled |
+| Rediscover | 1 | on | history | frequently played, long neglected; window halves toward a 30-day floor |
+| On Repeat | 1 | on | play-history histogram | ≥2 plays, touched within 30 days |
+| Essentials | 1 | on | play-history histogram | all-time play-count chart |
+| Discovery | 1 | on | play-history histogram | 1–3 plays, left alone 90+ days |
+| Loved Songs | 1 | on | queue `favorite` filter | starred tracks, oldest first |
+| New Music | 1 | on | queue `sort=released` | unplayed before played |
+| Never Played | 1 | **off** | library sweep − history | day-seeded shuffle (FNV-1a) |
+| Wrapped | 1 | on | this year's plays | name and slot carry the year — last year's recap stays on the shelf |
+| Daily Mix | 3 | on | top artists (history ∩ library) + popular padding | anchor artist plus what you actually play |
+| Artist Radio | 5 | on | top artists × library grouping | pure shelf per artist |
+| Genre Radio | 3 | on | library browse `kind=genres` + queue `genre` filter | top genres, your plays first |
+
+Defaults follow navibeat's rule — everything ON except Never Played, the only
+mix off by default upstream.
+
+All mixes are ordinary Aurral playlists that the **NaviBeat apps** (Android/iOS)
+recognize: shelf them by hour of day, show covers, and re-roll them from your
+phone through the control mailbox.
+
+## How it works
+
+1. **History:** `GET /api/play-events` (your account's API key) returns every
+   recorded play with `trackMbid`, `playedAt`, `durationMs`. Unlike Navidrome —
+   whose Subsonic API only exposes a track's LAST play — Aurral's history is
+   queryable, so the histogram is rebuilt from scratch on every due run. No
+   live collector, no drift.
+2. **Selection:** slot windows exactly like navibeat-mixes. Below
+   `minEventsForAffinity` plays the mixes honestly say **fallback** and use
+   popular-and-recent picks instead of pretending to know your mornings.
+   Artist cap, deterministic ranking, duplicate-scrobble filtering
+   (`max(60s, duration)`), tracks without a recording MBID skipped and counted.
+   Extended-family selections are navibeat-faithful: scored, per-artist capped,
+   deterministic (no RNG except Never Played's daily shuffle), and gated by
+   navibeat's MinMixSize (10) — a thin selection is not written, just logged.
+3. **AudioMuse fill:** each seed's recording MBID becomes
+   `song:recording:<mbid>`; `/api/similar_tracks` fills core mixes with
+   sonically related tracks. When AudioMuse cannot answer (index still
+   building), the mix is padded from your history instead — it never ships
+   half-empty. Extended families are pure selections (no AudioMuse padding).
+4. **Playlists:** written through Aurral's own Subsonic API, the same surface
+   navibeat-mixes uses, so every client sees ordinary playlists you own.
+   Descriptions carry the published `nb1:` wire format — human sentence,
+   attribution, then the machine line
+   `nb1:<kind>:<slot>:<date>:<mode>:<count>` (exactly six fields, last line so
+   truncation eats the human tail first). Numbered families keep stable
+   identities ("Daily Mix 2" is always nb1 slot `2`); singles carry
+   kind = slot = family key; Wrapped's slot is the year.
+5. **Control mailbox:** the plugin creates an `NaviBeat AudioMuse Mixes (control)`
+   playlist. NaviBeat clients write `nb1:cmd:reroll:<slot>:<nonce>` (or
+   `nb1:cmd:refresh`) commands into its description; the plugin polls every 15
+   minutes, regenerates, and answers with `nb1:res:` lines. Malformed commands
+   are cleared, never guessed.
+6. **Idempotency:** fixed names, reuse only when owner AND `nb1:` kind+slot
+   match, hand-made or foreign playlists are never adopted or touched, an
+   empty selection never empties a playlist, deleted playlists are recreated,
+   and an idle tick (everything already generated today) does not even page
+   the history.
+
+## Two credentials, and why (Aurral 3.3.0 reality)
+
+The plugin needs **both** your Aurral login and your personal API key, because
+the two surfaces authenticate differently on the deployed version:
+
+- **Playlist writes → Subsonic (`/rest`) with username + password.** Aurral
+  3.3.0 does not implement the OpenSubsonic `apiKeyAuthentication` extension
+  (the server rejects the `apiKey` parameter with "API key authentication is
+  not supported"). These are the same credentials the NaviBeat apps pair with.
+  Aurral main has since added the extension — a future upgrade could make this
+  key-only, but 3.3.0 cannot.
+- **Play history → app API (`/api/play-events`) with `X-Api-Key`**, your own
+  account key (Aurral web: Settings → the API key row; rotate it there).
+  History is scoped to the key's user, and the plugin's built-in apiAccess key
+  maps to a synthetic system user (`id: -1`) with an **empty history** — the
+  mixes would silently never learn anything. Never use a server-wide/admin key
+  for the history setting: same empty-history trap.
+
+The password sits in plugin settings, the same trust class as the AudioMuse
+token (Aurral encrypts plugin settings at rest).
+
+## Library resolvability filter
+
+Aurral's `createSubsonicPlaylist` resolves every song id against
+`library_tracks.identity_key` and **fails the whole call when one is missing**
+(error 70, "Requested data was not found"). Play events can carry client-reported
+MBIDs the library never indexed, and tracks scanned without an MBID but given
+one later (MusicBrainz lookup) have a file-based `identity_key` that
+`song:recording:<mbid>` never resolves for.
+
+So the plugin sweeps `POST /library/tracks/queue` (plugin admin key) **once a
+day**, caches the library's MBID set plus each track's artist (the anchor
+families group on it), and filters seeds and final mixes down to
+library-resolvable tracks — exclusions are logged per slot. The sweep is
+**fail-open**: when unavailable, generation proceeds without the filter and
+says so loudly. Old MBID-only caches are detected and re-swept automatically.
+
+Because the queue endpoint doesn't expose `identity_key`, the sweep can't catch
+every unresolvable id — so **writes are fault-tolerant** (v0.5.3): bulk attempt
+→ on failure, empty playlist + chunked adds (8 per call) → bisect failing
+chunks → exclude and log individually unresolvable tracks. Mixes always
+contain the resolvable subset; create and refresh paths both.
+
+**Sweep params are strict** (root-caused 2026-12-09 from docker logs):
+Aurral's `trackQueueInput` requires `limit`/`offset` as **numbers** with
+`limit ≤ 100`. Stringified values or over-cap limits get a 400, the sweep
+fails open silently, and mixes run unprotected. Paging is numeric 100, capped
+at 300 pages (covers 30k tracks).
+
+Also: failures are isolated **per slot** (one bad slot cannot take the others
+with it) and surfaced by **Test** as `Last slot error (age): slot: message`,
+because plugin `console.log` does not reliably reach container logs — all
+diagnostics log at **warn** level, which the plugin host forwards to the app
+logger. Test's message is capped at **500 chars** by Aurral (`messageResult`,
+pluginService.ts — the host rejects the whole result over the limit), so it
+packs diagnostics by priority (slot counts, lastError truncated, hard cap).
+That is the second Aurral schema limit to bite (the first: manifest
+`help`/`description` at 300).
+
+## Documented deviations (Aurral 3.3.0's data surface)
+
+- **Genre Radio ranks by library count, not by your plays** — navibeat ranks
+  genres by how much you play them, but per-track genre is not exposed to
+  plugins (the queue only filters by it).
+- **New Music uses released order** — navibeat's default "added" order needs a
+  per-track added date, which no endpoint exposes.
+- **Daily Mix has no genre widening** — navibeat widens the anchor via shared
+  genres; without per-track genre it is the anchor plus popular-and-recent
+  padding (the playlist sentence says so).
+- **Loved Songs' "oldest first" approximates with queue (library) order** —
+  added dates are not exposed.
+- **Decade Mixes and Blend are not shipped** — Decade needs per-track year
+  (same gap; album-by-album fetching is not worth the request count), and
+  Blend needs both partners' histories (this plugin is one account / one key).
+
+## Install
+
+1. Copy this folder (`manifest.json`, `index.js`, `LICENSE`, and optionally
+   `tests/`) into the plugins directory Aurral scans — for the Docker
+   deployment `/config/plugins/navibeat-audiomuse-mixes/` inside the container
+   (your mapped host folder).
+2. Settings → Plugins → this plugin:
+   - AudioMuse URL and API token (AudioMuse Administration → Setup Wizard →
+     Authentication).
+   - Your Aurral **username + password** and your **personal API key** (see
+     "Two credentials" above).
+   - **Time zone** (e.g. `America/Denver`) — slot windows follow that clock,
+     not the container's UTC.
+   - Family toggles (defaults follow navibeat: all ON except Never Played).
+3. Press **Test**: checks AudioMuse reachability, Subsonic auth as the
+   configured user, play-history reachability, slot state (`Slots: N/M
+   generated`), the library filter, and the control playlist.
+4. **Enable.** Mixes generate on the first tick (schedule: 15 min) and
+   re-check daily, plus on every control command.
+
+## Known limitations
+
+- Tracks without a recording MBID are skipped and counted.
+- The similarity index only exists after a completed AudioMuse analysis run;
+  until then mixes fill from history (fallback mode) — expected, not a bug.
+- Mix control polling is every 15 minutes (navibeat-mixes polls every 5);
+  re-roll latency is bounded by the plugin schedule.
+- Beta plugin API: contracts verified against Aurral main and 3.3.0; minor
+  drift possible.
+- The Aurral app API cannot write playlist *descriptions* (route schema drops
+  the field) — writes go through Subsonic's `comment` parameter instead, which
+  works. An upstream one-line schema addition would open the app API path.
+- **Flows cannot host these mixes** (verified against source 2026-12-09):
+  Aurral's flows are built by the discovery engine from hardcoded presets,
+  `POST /playlists/flows` accepts a templateId and tuning counts only (no
+  track injection, no description field), and flows are read-only over
+  Subsonic. A plugin cannot back a flow with AudioMuse, cannot place `nb1:`
+  markers on it, and cannot put the control mailbox on it. Flows-pane presence
+  for plugin mixes is an upstream core feature, not a plugin capability.
+- **The control playlist cannot be hidden in Aurral** (verified against
+  v3.3.0 source): there is no playlist hide/pin — no hidden/visible column on
+  playlist rows, no filter on the list handler, and the sidebar's custom order
+  only re-ranks (unlisted playlists fall to the end, they never disappear).
+  The control playlist must stay visible for the re-roll protocol, and
+  deleting it breaks re-roll until the plugin recreates it. **Workaround:**
+  drag it to the bottom of the sidebar's custom order. A real fix is an
+  upstream sidebar hide/pin feature.
+
+## Dev harness
+
+```
+node tests/harness-mixes.mjs
+```
+
+Runs against a stubbed fetch — no live servers. Covers: wire format, mailbox
+commands, idempotency, idle pass, deleted-playlist recreation, fallback
+honesty, bad-key resilience, timezone windows, per-slot isolation, sweep
+failure fail-open, the resolvability filter, the resilient writer against
+unresolvable ids, and all extended families (default-on rule, MinMixSize
+gate, toggle-off, mailbox re-roll). Last run: **110/110** (Node v22.14.0).
+
+## License
+
+GPL-3.0-or-later (see LICENSE). Slot model, selection rules, and the `nb1:`
+wire format adapted from [navibeat-mixes](https://github.com/nenadjokic/navibeat-mixes)
+by Nenad Jokic (GPL-3.0-or-later), with attribution in the source headers.
+
+**Companion plugin:** [AudioMuse Sonic Radio](https://github.com/ggrensteiner/audiomuse-radio).

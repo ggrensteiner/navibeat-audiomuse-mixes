@@ -1,0 +1,1619 @@
+// NaviBeat AudioMuse Mixes — an Aurral plugin.
+//
+// Generates NaviBeat-compatible daily mixes from Aurral's own listening
+// history, filled with AudioMuse sonic similarity. Zero dependencies: Node
+// builtins + global fetch only.
+//
+// The slot model, selection rules (hour-of-day windows, the Rediscover window
+// that halves toward a 30-day floor, the artist cap, deterministic ranking,
+// duplicate-scrobble filtering) and the nb1: wire format are adapted from
+// navibeat-mixes by Nenad Jokic, https://github.com/nenadjokic/navibeat-mixes,
+// GPL-3.0-or-later; this plugin is distributed under GPL-3.0 as well (LICENSE).
+//
+// Architecture (verified against Aurral main, Aurral v3.3.0 (the deployed
+// version — its Subsonic surface rejects apiKey auth), and navibeat-mixes main):
+//
+// - History: GET /api/play-events (admin API) returns every recorded play
+//   with trackMbid, playedAt and durationMs. Unlike Navidrome — whose Subsonic
+//   API only exposes a track's LAST play, forcing navibeat-mixes to watch
+//   scrobbles go by — Aurral's history is queryable, so the histogram is
+//   rebuilt from scratch on every run. No live collector, no drift.
+//
+// - Selection: hour-of-day slots exactly like navibeat-mixes (morning 05-11,
+//   afternoon 11-17, evening 17-23, night 23-05). Below minEventsForAffinity
+//   plays the mixes honestly say "fallback" and use popular-and-recent picks.
+//   Rediscover ranks frequently-played, long-neglected tracks and halves its
+//   window down to a 30-day floor rather than producing nothing.
+//
+// - AudioMuse: each seed's recording MBID becomes Aurral's Subsonic song id
+//   (song:recording:<mbid>), the item id AudioMuse stored when it analyzed
+//   this Aurral. /api/similar_tracks fills the mix with sonically related
+//   tracks. Tracks without a recording MBID are skipped (counted, reported).
+//
+// - Playlists: written through Aurral's own Subsonic API (/rest), the same
+//   surface navibeat-mixes uses, so the NaviBeat clients see ordinary
+//   playlists. Descriptions carry the published nb1 wire format:
+//     <human sentence>
+//     Made by NaviBeat AudioMuse Mixes · aurral
+//     nb1:<kind>:<slot>:<YYYY-MM-DD>:<mode>:<count>
+//   exactly six colon-separated fields, machine line last (truncation eats
+//   the tail first). The NaviBeat apps detect mixes by that line — kind
+//   timeofday / rediscover — shelf them, and write re-roll commands into a
+//   control playlist (kind control) whose description is polled here.
+//
+// - Idempotency: fixed playlist names, reuse only when owner AND nb1
+//   kind+slot match, never touch a hand-made playlist, leave a playlist
+//   alone when selection comes up empty, deterministic ranking (no RNG),
+//   and no playlist write when nothing changed.
+
+import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
+import path from "node:path";
+
+const STATE_FILE = "mixes.json";
+// Aurral rejects any requested protocol version above 1.16.x (minor > 16 →
+// error 30, "Server must upgrade") — verified in both v3.3.0 and main.
+// 1.16.1 is exactly what it advertises, so request that.
+const SUBSONIC_VERSION = "1.16.1";
+const SUBSONIC_CLIENT = "navibeat-audiomuse-mixes";
+const HISTORY_PAGE = 100; // the admin API caps a page at 100
+const HISTORY_MAX_PAGES = 30; // 3000 events per run
+const LIBRARY_MBIDS_FILE = "library-mbids.json";
+const LIB_SWEEP_PAGE_SIZE = 100; // Aurral's trackQueueInput caps limit at 100 — and wants numbers, not strings
+const LIB_SWEEP_MAX_PAGES = 300; // covers 30k tracks (library passed 25k on 2026-12-09)
+const LIB_MBID_TTL_MS = 24 * 3600000; // re-sweep once a day
+const SEEDS_PER_MIX = 6;
+const SIMILAR_N = 15;
+const SIMILAR_TIMEOUT_MS = 8000;
+const SUBSONIC_TIMEOUT_MS = 15000;
+const DESCRIPTION_MAX = 255; // Navidrome's declared comment limit; stay under it
+const ATTRIBUTION = "Made by NaviBeat AudioMuse Mixes · aurral";
+const CONTROL_NAME = "NaviBeat AudioMuse Mixes (control)";
+const RESULT_LINES_KEPT = 5;
+
+const TIME_SLOTS = ["morning", "afternoon", "evening", "night"];
+const CORE_SLOTS = [...TIME_SLOTS, "rediscover"];
+const SLOT_NAMES = { morning: "Morning", afternoon: "Afternoon", evening: "Evening", night: "Night", rediscover: "Rediscover" };
+const SLOT_RANGES = { morning: "05:00-11:00", afternoon: "11:00-17:00", evening: "17:00-23:00", night: "23:00-05:00" };
+
+// Extended families — navibeat's remaining mix set (v0.6.0). Numbered
+// families carry kind + numeric slot ("Daily Mix 2" is a stable identity);
+// singles carry kind = slot = family key (the rediscover pattern the apps
+// accept); Wrapped's slot is the year and its name carries it too, so last
+// year's recap stays on the shelf instead of being overwritten. Counts and
+// the MinMixSize gate follow navibeat's defaults (3/5/3 radios, min 10).
+const MIN_MIX_SIZE = 10; // navibeat: a thinner selection is not written
+const ON_REPEAT_WINDOW_DAYS = 30;
+const DISCOVERY_GAP_DAYS = 90;
+const QUEUE_QUERY_MAX_PAGES = 5; // loved/newmusic/genre query page cap
+const EXTRA_FAMILIES = [
+  { key: "onrepeat", kind: "onrepeat", name: "On Repeat", toggle: "enableOnRepeat" },
+  { key: "essentials", kind: "essentials", name: "Essentials", toggle: "enableEssentials" },
+  { key: "discovery", kind: "discovery", name: "Discovery", toggle: "enableDiscovery" },
+  { key: "loved", kind: "loved", name: "Loved Songs", toggle: "enableLoved" },
+  { key: "newmusic", kind: "newmusic", name: "New Music", toggle: "enableNewMusic" },
+  { key: "neverplayed", kind: "neverplayed", name: "Never Played", toggle: "enableNeverPlayed", defaultOn: false },
+  { key: "wrapped", kind: "wrapped", name: "Wrapped", toggle: "enableWrapped" },
+  { key: "dailymix", kind: "dailymix", name: "Daily Mix", count: 3, toggle: "enableDailyMix" },
+  { key: "artistradio", kind: "artistradio", name: "Artist Radio", count: 5, toggle: "enableArtistRadio" },
+  { key: "genreradio", kind: "genreradio", name: "Genre Radio", count: 3, toggle: "enableGenreRadio" },
+];
+
+function extraSlotKeys(settings) {
+  const keys = [];
+  for (const fam of EXTRA_FAMILIES) {
+    if (!boolOr(settings[fam.toggle], fam.defaultOn !== false)) continue;
+    if (fam.count) {
+      for (let n = 1; n <= fam.count; n += 1) keys.push(`${fam.key}${n}`);
+    } else {
+      keys.push(fam.key);
+    }
+  }
+  return keys;
+}
+
+function allSlotKeys(settings) {
+  return [...CORE_SLOTS, ...extraSlotKeys(settings)];
+}
+
+function familyForKey(key) {
+  for (const fam of EXTRA_FAMILIES) {
+    if (key === fam.key) return { fam, n: 0 };
+    if (fam.count && key.startsWith(fam.key)) {
+      const n = Number(key.slice(fam.key.length));
+      if (Number.isInteger(n) && n >= 1 && n <= fam.count) return { fam, n };
+    }
+  }
+  return null;
+}
+
+// Warn level on purpose: the plugin host forwards console.warn/error to the
+// app logger at warn level, which reliably reaches `docker logs`; plugin
+// console.log (info) lines have proven unreliable there.
+const log = (...args) => console.warn("[navibeat-audiomuse-mixes]", ...args);
+
+// ------------------------------------------------------------------ helpers
+
+function normalizeText(value) {
+  return String(value == null ? "" : value).trim();
+}
+
+function truncateText(value, max) {
+  const text = normalizeText(value);
+  return text.length > max ? `${text.slice(0, max - 1)}...` : text;
+}
+
+function agoText(ms) {
+  const minutes = Math.round((Number(ms) || 0) / 60000);
+  if (minutes < 1) return "<1m";
+  if (minutes < 90) return `${minutes}m`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 36) return `${hours}h`;
+  return `${Math.round(hours / 24)}d`;
+}
+
+function normalizeKey(value) {
+  return normalizeText(value).toLowerCase();
+}
+
+function numberOr(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
+}
+
+function boolOr(value, fallback) {
+  if (value === false || value === "false") return false;
+  if (value === true || value === "true") return true;
+  return fallback;
+}
+
+// Slot windows and the daily date label must follow the LISTENER's wall
+// clock, not the server process's clock — navibeat-mixes v0.9.35 fixed the
+// same UTC bug for Navidrome by reading the server offset. An explicit IANA
+// timeZone setting removes all ambiguity; empty falls back to the process
+// clock (which is UTC in most containers).
+let activeZone = null; // Intl formatter for settings.timeZone, set once per tick
+
+function zoneFormatter(timeZone) {
+  if (!timeZone) return null;
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+    });
+  } catch {
+    return null; // invalid zone name — fall back to the process clock
+  }
+}
+
+function partsOf(fmt, d) {
+  const out = {};
+  for (const p of fmt.formatToParts(d)) out[p.type] = p.value;
+  return out;
+}
+
+function hourInZone(epochMs, fmt) {
+  if (!fmt) return new Date(epochMs).getHours();
+  const hour = parseInt(partsOf(fmt, new Date(epochMs)).hour, 10);
+  return Number.isFinite(hour) ? hour % 24 : new Date(epochMs).getHours();
+}
+
+function localDate(d = new Date()) {
+  if (activeZone) {
+    const p = partsOf(activeZone, d);
+    return `${p.year}-${p.month}-${p.day}`;
+  }
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+// Same boundaries as navibeat-mixes internal/mixes/slots.go SlotForHour.
+function slotForHour(hour) {
+  if (hour >= 5 && hour < 11) return "morning";
+  if (hour >= 11 && hour < 17) return "afternoon";
+  if (hour >= 17 && hour < 23) return "evening";
+  return "night";
+}
+
+// Aurral Subsonic song ids: "song:<identityKey>" or "album-song:<n>:<identityKey>",
+// identityKey "recording:<mbid>" for MBID-matched tracks. Returns the
+// lowercased recording MBID or null.
+function recordingMbidFromSongId(songId) {
+  const raw = normalizeText(songId);
+  let identityKey = null;
+  if (raw.startsWith("song:")) identityKey = raw.slice("song:".length);
+  else if (raw.startsWith("album-song:")) {
+    const match = /^album-song:\d+:(.+)$/.exec(raw);
+    identityKey = match ? match[1] : null;
+  }
+  if (!identityKey) return null;
+  const match = /^recording:(.+)$/.exec(identityKey);
+  return match ? normalizeKey(match[1]) : null;
+}
+
+// ------------------------------------------------------------ nb1 wire format
+
+// Meta: {kind, slot, date, mode, count} — exactly six colon-separated fields
+// after the "nb1" version tag. A seventh field or a different tag makes every
+// installed NaviBeat client ignore the playlist (docs/PRESENTATION-WIRE-FORMAT.md).
+function formatMetaLine(meta) {
+  return ["nb1", meta.kind, meta.slot, meta.date, meta.mode, String(meta.count)].join(":");
+}
+
+function makeDescription(human, meta) {
+  let text = `${normalizeText(human)}\n${ATTRIBUTION}\n${formatMetaLine(meta)}`;
+  if (text.length > DESCRIPTION_MAX) {
+    // Truncate the human sentence, never the machine tail.
+    const budget = DESCRIPTION_MAX - ATTRIBUTION.length - formatMetaLine(meta).length - 2;
+    const shortened = budget > 20 ? `${normalizeText(human).slice(0, budget)}…` : normalizeText(human).slice(0, 20);
+    text = `${shortened}\n${ATTRIBUTION}\n${formatMetaLine(meta)}`;
+  }
+  return text;
+}
+
+function parseMeta(comment) {
+  for (const line of String(comment || "").split("\n")) {
+    const t = line.trim();
+    if (!t.startsWith("nb1:")) continue;
+    const parts = t.split(":");
+    if (parts.length !== 6) return null; // truncated or padded: not safe to act on
+    const count = Number(parts[5]);
+    if (!Number.isInteger(count)) return null;
+    return { kind: parts[1], slot: parts[2], date: parts[3], mode: parts[4], count };
+  }
+  return null;
+}
+
+// Commands: nb1:cmd:<reroll|refresh>:<slot>:<nonce> — five fields, nonce
+// required (without it a left-behind command would re-execute every poll).
+function parseAllCommands(comment) {
+  const out = [];
+  for (const line of String(comment || "").split("\n")) {
+    const t = line.trim();
+    if (!t.startsWith("nb1:cmd:")) continue;
+    const parts = t.split(":");
+    if (parts.length !== 5) continue; // malformed: ignored, and cleared by the caller
+    const kind = parts[2];
+    if (kind !== "reroll" && kind !== "refresh") continue;
+    if (!parts[4]) continue; // no nonce
+    out.push({ kind, slot: parts[3], nonce: parts[4], line: t });
+  }
+  return out;
+}
+
+function formatResult(kind, slot, nonce) {
+  return ["nb1", "res", kind, slot, nonce].join(":");
+}
+
+// ------------------------------------------------------------------- state
+
+async function loadState(dataFolder) {
+  await mkdir(dataFolder, { recursive: true });
+  let state = null;
+  try {
+    state = JSON.parse(await readFile(path.join(dataFolder, STATE_FILE), "utf8"));
+  } catch {
+    state = null;
+  }
+  if (!state || typeof state !== "object") state = {};
+  if (!state.slots || typeof state.slots !== "object") state.slots = {};
+  if (!state.control || typeof state.control !== "object") state.control = {};
+  return state;
+}
+
+async function saveState(dataFolder, state) {
+  const file = path.join(dataFolder, STATE_FILE);
+  const tmp = `${file}.${process.pid}.tmp`;
+  state.updatedAt = Date.now();
+  await writeFile(tmp, JSON.stringify(state, null, 1));
+  await rename(tmp, file);
+}
+
+// The set of MBIDs the library actually contains. Aurral's
+// createSubsonicPlaylist resolves every song id against
+// library_tracks.identity_key and fails the WHOLE call when one is missing —
+// so mixes must only contain tracks the library resolves. Play events can
+// carry client-reported MBIDs the library never indexed; one of those would
+// sink an entire mix. The sweep pages /library/tracks/queue with the plugin
+// admin key (same pattern as the radio plugin) and caches a day.
+// Fail-open: when the sweep is unavailable we generate without the filter —
+// worst case is the previous behaviour — and say so loudly.
+async function loadLibraryMbids(api, dataFolder) {
+  const file = path.join(dataFolder, LIBRARY_MBIDS_FILE);
+  let cached = null;
+  try {
+    cached = JSON.parse(await readFile(file, "utf8"));
+  } catch {
+    cached = null;
+  }
+  if (cached && Array.isArray(cached.mbids) && Array.isArray(cached.rows) && Date.now() - (cached.builtAt || 0) < LIB_MBID_TTL_MS) {
+    return { mbids: new Set(cached.mbids), rows: cached.rows, error: "" };
+  }
+  const mbids = [];
+  const rows = []; // [mbid, artist] — the artist grouping the extended families need
+  let offset = 0;
+  let pages = 0;
+  try {
+    while (pages < LIB_SWEEP_MAX_PAGES) {
+      const response = await fetch(`${api.url}/library/tracks/queue`, {
+        method: "POST",
+        headers: { "X-Api-Key": api.key, "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: LIB_SWEEP_PAGE_SIZE, offset }),
+      });
+      if (!response.ok) throw new Error(`Aurral API answered ${response.status} on /library/tracks/queue`);
+      const body = JSON.parse(await response.text());
+      const pageRows = Array.isArray(body.tracks) ? body.tracks : [];
+      for (const row of pageRows) {
+        const mbid = normalizeText(row && row.trackMbid);
+        if (mbid) {
+          mbids.push(mbid);
+          rows.push([mbid, normalizeText(row && row.artist)]);
+        }
+      }
+      pages += 1;
+      if (!body.hasMore || pageRows.length === 0) break;
+      offset += LIB_SWEEP_PAGE_SIZE;
+    }
+  } catch (error) {
+    const message = String((error && error.message) || error);
+    log(`library sweep failed (${message}); generating WITHOUT the resolvability filter`);
+    return { mbids: null, rows: [], error: message };
+  }
+  if (!mbids.length) {
+    log("library sweep returned no MBIDs; generating WITHOUT the resolvability filter");
+    return { mbids: null, rows: [], error: "sweep returned no MBIDs" };
+  }
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify({ builtAt: Date.now(), count: mbids.length, mbids, rows }));
+    await rename(tmp, file);
+  } catch {
+    /* a failed cache write is not fatal */
+  }
+  log(`library sweep: ${mbids.length} MBIDs in ${pages} pages`);
+  return { mbids: new Set(mbids), rows, error: "" };
+}
+
+// --------------------------------------------------------- Subsonic client
+
+function subsonicBase(settings, api) {
+  const explicit = normalizeText(settings.subsonicUrl).replace(/\/+$/, "");
+  if (explicit) return explicit.endsWith("/rest") ? explicit : `${explicit}/rest`;
+  try {
+    return `${new URL(api.url).origin}/rest`;
+  } catch {
+    return "";
+  }
+}
+
+async function subsonicCall(settings, api, method, params = {}, { timeoutMs = SUBSONIC_TIMEOUT_MS } = {}) {
+  const base = subsonicBase(settings, api);
+  const user = normalizeText(settings.subsonicUsername);
+  const pass = normalizeText(settings.subsonicPassword);
+  if (!base) return { ok: false, error: "No Subsonic URL (could not derive one and none is set)" };
+  if (!user || !pass) return { ok: false, error: "Subsonic username or password is not set" };
+  const url = new URL(`${base}/${method}.view`);
+  // Aurral 3.3.0 does NOT implement apiKeyAuthentication on its Subsonic
+  // surface — it rejects the apiKey parameter ("API key authentication is
+  // not supported"). Playlist writes therefore use the same username and
+  // password the NaviBeat apps pair with. Play history keeps using the
+  // personal API key (see aurralGet) — that surface does resolve per-user
+  // keys, and the plugin's built-in key maps to a system user with an empty
+  // history.
+  url.searchParams.set("u", user);
+  url.searchParams.set("p", pass);
+  url.searchParams.set("v", SUBSONIC_VERSION);
+  url.searchParams.set("c", SUBSONIC_CLIENT);
+  url.searchParams.set("f", "json");
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== undefined && item !== null && item !== "") url.searchParams.append(key, String(item));
+      }
+    } else {
+      url.searchParams.set(key, String(value));
+    }
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url.toString(), { signal: controller.signal });
+    const text = await response.text();
+    let body = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = null;
+    }
+    const sr = body && body["subsonic-response"];
+    if (!sr) return { ok: false, error: `Unexpected response from ${base} (HTTP ${response.status})` };
+    if (sr.status !== "ok") {
+      const err = sr.error || {};
+      return { ok: false, error: `Subsonic ${method}: ${err.message || err.code || "error"}`, code: err.code };
+    }
+    return { ok: true, data: sr };
+  } catch (error) {
+    return { ok: false, error: `Subsonic ${method} failed: ${String((error && error.message) || error)}` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// -------------------------------------------------------- AudioMuse client
+
+async function amCall(settings, pathname, params, { timeoutMs = SIMILAR_TIMEOUT_MS } = {}) {
+  const base = normalizeText(settings.audioMuseUrl).replace(/\/+$/, "");
+  if (!base) return { status: 0, data: null, error: "AudioMuse URL is not set" };
+  const url = new URL(base + pathname);
+  for (const [key, value] of Object.entries(params || {})) {
+    if (value !== undefined && value !== null && value !== "") url.searchParams.set(key, String(value));
+  }
+  const serverName = normalizeText(settings.serverName);
+  if (serverName && !url.searchParams.has("server")) url.searchParams.set("server", serverName);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${normalizeText(settings.apiToken)}` },
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    return { status: response.status, data };
+  } catch (error) {
+    return { status: 0, data: null, error: String((error && error.message) || error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ------------------------------------------------------------- admin API
+
+async function aurralGet(api, pathname, params = {}, userKey = "") {
+  const url = new URL(`${api.url}${pathname}`);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUBSONIC_TIMEOUT_MS);
+  try {
+    const response = await fetch(url.toString(), {
+      headers: { "X-Api-Key": normalizeText(userKey) },
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!response.ok) return { ok: false, status: response.status, error: `Aurral API answered ${response.status}` };
+    return { ok: true, status: response.status, data };
+  } catch (error) {
+    return { ok: false, status: 0, error: String((error && error.message) || error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------- history
+
+async function loadHistory(api, days, userKey) {
+  const cutoff = Date.now() - days * 86400000;
+  const events = [];
+  let offset = 0;
+  let pages = 0;
+  while (pages < HISTORY_MAX_PAGES) {
+    const res = await aurralGet(api, "/play-events", { limit: HISTORY_PAGE, offset }, userKey);
+    if (!res.ok) throw new Error(res.error || "Play history unavailable");
+    const batch = Array.isArray(res.data && res.data.events) ? res.data.events : [];
+    for (const event of batch) events.push(event);
+    pages += 1;
+    if (batch.length < HISTORY_PAGE) break;
+    offset += HISTORY_PAGE;
+  }
+  const kept = events.filter((e) => Number(e && e.playedAt) >= cutoff);
+  return { events: kept, pages };
+}
+
+// Rebuilds the hour-of-day histogram from play events. Dedup rule mirrors
+// navibeat-mixes: a repeat of the same track inside max(60s, duration) counts
+// once (real clients re-scrobble in bursts).
+function buildHistogram(events) {
+  const sorted = [...events].sort((a, b) => Number(a.playedAt || 0) - Number(b.playedAt || 0));
+  const slots = new Map(); // mbid -> Map(slot -> count)
+  const totals = new Map(); // mbid -> {count, lastPlayed, title, artist, album, durationMs}
+  const lastSeen = new Map(); // track key -> last accepted playedAt
+  let accepted = 0;
+  let skippedNoMbid = 0;
+  for (const event of sorted) {
+    const mbid = normalizeKey(event && event.trackMbid);
+    if (!mbid) {
+      skippedNoMbid += 1;
+      continue;
+    }
+    const playedAt = Number(event.playedAt || 0);
+    const key = normalizeText(event && event.trackId) || mbid;
+    const last = lastSeen.get(key);
+    const window = Math.max(60000, Number(event && event.durationMs) || 0);
+    if (last !== undefined && playedAt - last <= window) continue;
+    lastSeen.set(key, playedAt);
+    accepted += 1;
+    const slot = slotForHour(hourInZone(playedAt, activeZone));
+    if (!slots.has(mbid)) slots.set(mbid, new Map());
+    const slotMap = slots.get(mbid);
+    slotMap.set(slot, (slotMap.get(slot) || 0) + 1);
+    const tot = totals.get(mbid) || { count: 0, lastPlayed: 0, title: "", artist: "", album: "", durationMs: 0 };
+    tot.count += 1;
+    if (playedAt > tot.lastPlayed) tot.lastPlayed = playedAt;
+    if (!tot.title && event.title) tot.title = String(event.title);
+    if (!tot.artist && event.artist) tot.artist = String(event.artist);
+    if (!tot.album && event.album) tot.album = String(event.album);
+    if (!tot.durationMs && event.durationMs) tot.durationMs = Number(event.durationMs) || 0;
+    totals.set(mbid, tot);
+  }
+  return { slots, totals, accepted, skippedNoMbid };
+}
+
+// -------------------------------------------------------------- selection
+
+function byTitleThenId(a, b) {
+  return String(a.title).localeCompare(String(b.title)) || String(a.mbid).localeCompare(String(b.mbid));
+}
+
+function rankBySlot(built, slot, limit) {
+  const rows = [];
+  for (const [mbid, slotMap] of built.slots) {
+    const count = slotMap.get(slot) || 0;
+    if (count <= 0) continue;
+    const tot = built.totals.get(mbid) || {};
+    rows.push({ mbid, slotCount: count, ...tot });
+  }
+  rows.sort((a, b) => b.slotCount - a.slotCount || (b.count || 0) - (a.count || 0) || byTitleThenId(a, b));
+  return rows.slice(0, limit);
+}
+
+function rankFallback(built, limit) {
+  const rows = [];
+  for (const [mbid, tot] of built.totals) {
+    if (!tot.count) continue;
+    rows.push({ mbid, ...tot });
+  }
+  rows.sort((a, b) => b.count - a.count || b.lastPlayed - a.lastPlayed || byTitleThenId(a, b));
+  return rows.slice(0, limit);
+}
+
+// Rediscover: played at least twice, left alone longest. The window is a
+// preference, not a gate: halve it until the mix can fill, floor 30 days.
+function selectRediscover(built, days, size) {
+  const now = Date.now();
+  let window = Math.max(30, days);
+  let candidates = [];
+  for (;;) {
+    candidates = [];
+    for (const [mbid, tot] of built.totals) {
+      const elapsedDays = (now - (tot.lastPlayed || 0)) / 86400000;
+      if (tot.count >= 2 && elapsedDays >= window && elapsedDays >= 30) {
+        candidates.push({ mbid, elapsedDays, ...tot });
+      }
+    }
+    candidates.sort((a, b) => b.elapsedDays - a.elapsedDays || byTitleThenId(a, b));
+    if (candidates.length >= size || window <= 30) break;
+    window = Math.max(30, Math.floor(window / 2));
+  }
+  return { tracks: candidates, windowDays: window, widened: window < Math.max(30, days) };
+}
+
+function assembleMix(seeds, similar, size, maxPerArtist) {
+  const out = [];
+  const perArtist = new Map();
+  const take = (track) => {
+    if (out.length >= size) return false;
+    const mbid = normalizeKey(track && track.mbid);
+    if (!mbid) return false;
+    if (out.some((t) => t.mbid === mbid)) return false;
+    const artist = normalizeKey(track.artist);
+    if (artist) {
+      const used = perArtist.get(artist) || 0;
+      if (used >= maxPerArtist) return false;
+      perArtist.set(artist, used + 1);
+    }
+    out.push({ mbid, title: normalizeText(track.title), artist: normalizeText(track.artist), album: normalizeText(track.album) });
+    return true;
+  };
+  for (const seed of seeds) take(seed);
+  for (const candidate of similar) take(candidate);
+  return out;
+}
+
+function padFromTotals(built, mix, size, maxPerArtist) {
+  if (mix.length >= size) return mix;
+  const have = new Set(mix.map((t) => t.mbid));
+  const perArtist = new Map();
+  for (const track of mix) {
+    const artist = normalizeKey(track.artist);
+    if (artist) perArtist.set(artist, (perArtist.get(artist) || 0) + 1);
+  }
+  for (const row of rankFallback(built, size * 3)) {
+    if (mix.length >= size) break;
+    if (have.has(row.mbid)) continue;
+    const artist = normalizeKey(row.artist);
+    if (artist && (perArtist.get(artist) || 0) >= maxPerArtist) continue;
+    if (artist) perArtist.set(artist, (perArtist.get(artist) || 0) + 1);
+    have.add(row.mbid);
+    mix.push({ mbid: row.mbid, title: normalizeText(row.title), artist: normalizeText(row.artist), album: normalizeText(row.album) });
+  }
+  return mix;
+}
+
+// ------------------------------------------------------- AudioMuse filling
+
+async function expandSeeds(settings, seedTracks) {
+  const candidates = [];
+  const seen = new Set(seedTracks.map((t) => t.mbid));
+  let failures = 0;
+  for (const seed of seedTracks.slice(0, SEEDS_PER_MIX)) {
+    const result = await amCall(settings, "/api/similar_tracks", {
+      n: SIMILAR_N,
+      item_id: `song:recording:${seed.mbid}`,
+    });
+    if (result.status !== 200 || !Array.isArray(result.data)) {
+      failures += 1;
+      continue;
+    }
+    for (const row of result.data) {
+      const mbid = recordingMbidFromSongId(row && row.item_id);
+      if (!mbid || seen.has(mbid)) continue;
+      seen.add(mbid);
+      candidates.push({ mbid, title: normalizeText(row.title), artist: normalizeText(row.author), album: normalizeText(row.album) });
+    }
+  }
+  if (failures) log(`AudioMuse similar_tracks failed for ${failures} of ${Math.min(seedTracks.length, SEEDS_PER_MIX)} seeds`);
+  return candidates;
+}
+
+// -------------------------------------------------------- playlist plumbing
+
+function playlistArray(value) {
+  if (Array.isArray(value)) return value;
+  return value ? [value] : [];
+}
+
+// The owner check compares playlist owners against the configured username.
+// (tokeninfo would be the OpenSubsonic way to resolve a key's username, but
+// it REQUIRES apiKey auth — which Aurral 3.3.0 does not implement — and the
+// username is known from settings anyway.)
+function usernameOf(settings) {
+  return normalizeText(settings.subsonicUsername);
+}
+
+// Playlist ids appear with and without the "shared:" prefix depending on the
+// endpoint; compare them normalized so a liveness check never false-positives.
+const normPid = (id) => normalizeText(id).replace(/^shared:/, "");
+
+async function findOwnedPlaylist(settings, api, name, username) {
+  const listed = await subsonicCall(settings, api, "getPlaylists");
+  if (!listed.ok) return listed;
+  const owner = normalizeKey(username);
+  const playlists = playlistArray(listed.data.playlists && listed.data.playlists.playlist);
+  const matches = playlists.filter(
+    (pl) => normalizeText(pl && pl.name) === name && normalizeKey(pl && pl.owner) === owner,
+  );
+  return { ok: true, matches };
+}
+
+async function readPlaylist(settings, api, id) {
+  const result = await subsonicCall(settings, api, "getPlaylist", { id });
+  if (!result.ok) return result;
+  const pl = result.data.playlist || {};
+  const entries = playlistArray(pl.entry || pl.song);
+  const songIds = entries.map((entry) => normalizeText(entry && entry.id)).filter(Boolean);
+  return {
+    ok: true,
+    id: normalizeText(pl.id) || id,
+    name: normalizeText(pl.name),
+    comment: pl.comment == null ? "" : String(pl.comment),
+    songIds,
+  };
+}
+
+// Reuse only when owner AND nb1 kind+slot match. A name collision with a
+// hand-made or foreign playlist is reported, never adopted.
+async function findMix(settings, api, name, kind, slot, username) {
+  const found = await findOwnedPlaylist(settings, api, name, username);
+  if (!found.ok) return found;
+  for (const match of found.matches) {
+    const pl = await readPlaylist(settings, api, normalizeText(match.id));
+    if (!pl.ok) return pl;
+    const meta = parseMeta(pl.comment);
+    if (meta && meta.kind === kind && meta.slot === slot) return { ok: true, playlist: pl };
+  }
+  return { ok: true, playlist: null, collision: found.matches.length > 0 };
+}
+
+async function createMixPlaylist(settings, api, name, songIds) {
+  const params = { name };
+  if (songIds.length) params.songId = songIds;
+  const created = await subsonicCall(settings, api, "createPlaylist", params);
+  if (!created.ok) return created;
+  const pl = created.data.playlist || {};
+  const id = normalizeText(pl.id);
+  if (!id) return { ok: false, error: "createPlaylist returned no playlist id" };
+  return { ok: true, id };
+}
+
+const MIX_ADD_CHUNK = 8;
+
+// Aurral resolves playlist song ids all-or-nothing: one id whose
+// identity_key doesn't match sinks the whole create/update with "Requested
+// data was not found" (error 70). The library sweep can't catch every
+// mismatch — the queue endpoint doesn't expose identity_key, so a track
+// scanned without an MBID but given one later (MusicBrainz lookup) carries
+// a file-based identity_key and a real mbid, and song:recording:<mbid> will
+// never resolve for it. So writes are fault-tolerant: try bulk, and on
+// failure create an empty playlist and add tracks in chunks, bisecting
+// failing chunks down to individual tracks. Unresolvable tracks are
+// excluded and logged — never fatal.
+async function addTracksResilient(settings, api, playlistId, songIds, label) {
+  let accepted = 0;
+  let excluded = 0;
+  const addChunk = async (ids) => {
+    if (!ids.length) return;
+    const res = await subsonicCall(settings, api, "updatePlaylist", { playlistId, songIdToAdd: ids });
+    if (res.ok) {
+      accepted += ids.length;
+      return;
+    }
+    if (ids.length === 1) {
+      excluded += 1;
+      log(`${label}: track not resolvable in the library, excluded: ${ids[0]}`);
+      return;
+    }
+    const half = Math.ceil(ids.length / 2);
+    await addChunk(ids.slice(0, half));
+    await addChunk(ids.slice(half));
+  };
+  for (let i = 0; i < songIds.length; i += MIX_ADD_CHUNK) {
+    await addChunk(songIds.slice(i, i + MIX_ADD_CHUNK));
+  }
+  return { accepted, excluded };
+}
+
+async function createMixResilient(settings, api, name, songIds, label) {
+  const bulk = await createMixPlaylist(settings, api, name, songIds);
+  if (bulk.ok) return bulk;
+  log(`${name}: bulk create failed (${bulk.error}); falling back to resilient adds`);
+  const empty = await createMixPlaylist(settings, api, name, []);
+  if (!empty.ok) return empty;
+  const res = await addTracksResilient(settings, api, empty.id, songIds, label || name);
+  if (!res.accepted) {
+    await subsonicCall(settings, api, "deletePlaylist", { playlistId: empty.id });
+    return { ok: false, error: bulk.error };
+  }
+  return { ok: true, id: empty.id, excluded: res.excluded };
+}
+
+// Two-step so removal indexes always refer to the pre-update order:
+// removals first (indexes), then additions (append at the end).
+async function updateMixContents(settings, api, playlist, comment, desiredSongIds) {
+  const current = playlist.songIds || [];
+  const desiredSet = new Set(desiredSongIds);
+  const currentSet = new Set(current);
+  const toAdd = desiredSongIds.filter((id) => !currentSet.has(id));
+  const removeIndexes = [];
+  current.forEach((id, index) => {
+    if (!desiredSet.has(id)) removeIndexes.push(String(index));
+  });
+  const commentChanged = comment !== playlist.comment;
+  if (!toAdd.length && !removeIndexes.length && !commentChanged) {
+    return { ok: true, unchanged: true };
+  }
+  if (removeIndexes.length || commentChanged) {
+    const params = { playlistId: playlist.id };
+    if (removeIndexes.length) params.songIndexToRemove = removeIndexes;
+    if (commentChanged) params.comment = comment;
+    const removed = await subsonicCall(settings, api, "updatePlaylist", params);
+    if (!removed.ok) return removed;
+  }
+  if (toAdd.length) {
+    // Resilient adds: one unresolvable id must not sink the whole refresh.
+    const res = await addTracksResilient(settings, api, playlist.id, toAdd, "mix refresh");
+    if (res.excluded) log(`mix refresh: ${res.excluded} track(s) not resolvable in the library, excluded`);
+  }
+  return { ok: true };
+}
+
+// ---------------------------------------------------------- control mailbox
+
+function controlDescription() {
+  return makeDescription(
+    "Commands for the NaviBeat AudioMuse Mixes plugin. NaviBeat clients write re-roll requests here.",
+    { kind: "control", slot: "control", date: localDate(), mode: "control", count: 0 },
+  );
+}
+
+async function ensureControl(settings, api, state, username) {
+  const found = await findOwnedPlaylist(settings, api, CONTROL_NAME, username);
+  if (!found.ok) return found;
+  for (const match of found.matches) {
+    const pl = await readPlaylist(settings, api, normalizeText(match.id));
+    if (!pl.ok) return pl;
+    const meta = parseMeta(pl.comment);
+    if (meta && meta.kind === "control") {
+      state.control = { playlistId: pl.id };
+      return { ok: true, playlist: pl };
+    }
+  }
+  if (found.matches.length) {
+    log(`control playlist name is taken by a non-control playlist; mailbox stays off`);
+    return { ok: true, playlist: null };
+  }
+  const created = await createMixPlaylist(settings, api, CONTROL_NAME, []);
+  if (!created.ok) return created;
+  const described = await subsonicCall(settings, api, "updatePlaylist", {
+    playlistId: created.id,
+    comment: controlDescription(),
+  });
+  if (!described.ok) return described;
+  state.control = { playlistId: created.id };
+  const pl = await readPlaylist(settings, api, created.id);
+  return pl.ok ? { ok: true, playlist: pl } : pl;
+}
+
+async function pollMailbox(settings, api, control, regenerate) {
+  const pl = await readPlaylist(settings, api, control.id);
+  if (!pl.ok) {
+    log(`mailbox read failed: ${pl.error}`);
+    return;
+  }
+  const commands = parseAllCommands(pl.comment);
+  if (!commands.length) return;
+  let comment = pl.comment;
+  for (const cmd of commands) {
+    let resultKind = "done";
+    let resultSlot = cmd.slot;
+    if (cmd.kind === "refresh") {
+      await regenerate(null);
+    } else if (cmd.kind === "reroll" && allSlotKeys(settings).includes(cmd.slot)) {
+      await regenerate([cmd.slot]);
+    } else {
+      resultKind = "rejected";
+    }
+    // Clear every nb1:cmd line (valid or malformed — malformed must never
+    // sit there re-failing), keep unknown lines byte for byte.
+    comment = comment
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("nb1:cmd:"))
+      .join("\n");
+    comment = `${comment}\n${formatResult(resultKind, resultSlot, cmd.nonce)}`;
+    log(`mailbox: ${cmd.kind}${cmd.slot ? ` ${cmd.slot}` : ""} -> ${resultKind} (nonce ${cmd.nonce})`);
+  }
+  // Keep only the most recent result lines.
+  const lines = comment.split("\n");
+  const resultPositions = [];
+  lines.forEach((line, index) => {
+    if (line.trim().startsWith("nb1:res:")) resultPositions.push(index);
+  });
+  const stale = new Set(resultPositions.slice(0, Math.max(0, resultPositions.length - RESULT_LINES_KEPT)));
+  comment = lines.filter((_, index) => !stale.has(index)).join("\n");
+  const updated = await subsonicCall(settings, api, "updatePlaylist", { playlistId: control.id, comment });
+  if (!updated.ok) log(`mailbox write-back failed: ${updated.error}`);
+}
+
+// ------------------------------------------------------- extended families
+
+// FNV-1a 32-bit — the day-seeded shuffle for Never Played (navibeat seeds
+// its shuffle the same way: same order within a day, different the next).
+function fnv32(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+// navibeat's takeIDsCapped: score descending, ties by id ascending
+// (deterministic — no RNG anywhere), per-artist cap, take up to size.
+// cap <= 0 disables the cap (single-artist shelves: the subject IS the
+// artist, capping would throttle the mix itself).
+function takeCapped(scored, size, cap) {
+  const sorted = [...scored].sort((a, b) => (b.score - a.score) || String(a.mbid).localeCompare(String(b.mbid)));
+  const perArtist = new Map();
+  const out = [];
+  for (const item of sorted) {
+    if (out.length >= size) break;
+    if (cap > 0) {
+      const key = normalizeKey(item.artist);
+      const used = perArtist.get(key) || 0;
+      if (used >= cap) continue;
+      perArtist.set(key, used + 1);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+// Order-preserving take for pre-ordered selections (shuffles, loved order,
+// released order) — same cap semantics as takeCapped.
+function takeInOrder(items, size, cap) {
+  const perArtist = new Map();
+  const out = [];
+  for (const item of items) {
+    if (out.length >= size) break;
+    if (cap > 0) {
+      const key = normalizeKey(item.artist);
+      const used = perArtist.get(key) || 0;
+      if (used >= cap) continue;
+      perArtist.set(key, used + 1);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function histList(built) {
+  const rows = [];
+  for (const [mbid, tot] of built.totals) {
+    if (!tot || !tot.count) continue;
+    rows.push({
+      mbid,
+      count: tot.count,
+      lastPlayed: Number(tot.lastPlayed) || 0,
+      artist: tot.artist || "",
+    });
+  }
+  return rows;
+}
+
+function yearInZone(epochMs) {
+  const d = new Date(Number(epochMs) || 0);
+  if (activeZone) return Number(partsOf(activeZone, d).year);
+  return d.getFullYear();
+}
+
+function buildOnRepeat(built, size, cap) {
+  const now = Date.now();
+  const windowMs = ON_REPEAT_WINDOW_DAYS * 86400000;
+  const scored = histList(built)
+    .filter((t) => t.count >= 2 && now - t.lastPlayed <= windowMs)
+    .map((t) => ({ mbid: t.mbid, artist: t.artist, score: t.count }));
+  return takeCapped(scored, size, cap);
+}
+
+function buildEssentials(built, size, cap) {
+  const scored = histList(built)
+    .filter((t) => t.count >= 1)
+    .map((t) => ({ mbid: t.mbid, artist: t.artist, score: t.count }));
+  return takeCapped(scored, size, cap);
+}
+
+function buildDiscovery(built, size, cap) {
+  const now = Date.now();
+  const gapMs = DISCOVERY_GAP_DAYS * 86400000;
+  const scored = histList(built)
+    .filter((t) => t.count >= 1 && t.count <= 3 && now - t.lastPlayed >= gapMs)
+    .map((t) => ({
+      mbid: t.mbid,
+      artist: t.artist,
+      score: Math.floor((now - t.lastPlayed) / (7 * 86400000)) + (4 - t.count),
+    }));
+  return takeCapped(scored, size, cap);
+}
+
+function buildWrapped(built, events, year, size, cap) {
+  const plays = new Map();
+  for (const event of events) {
+    const mbid = normalizeKey(event && event.trackMbid);
+    if (!mbid || yearInZone(Number(event.playedAt || 0)) !== year) continue;
+    plays.set(mbid, (plays.get(mbid) || 0) + 1);
+  }
+  const scored = [];
+  for (const [mbid, count] of plays) {
+    const tot = built.totals.get(mbid);
+    scored.push({ mbid, artist: (tot && tot.artist) || "", score: count });
+  }
+  return takeCapped(scored, size, cap);
+}
+
+function buildNeverPlayed(libRows, built, daySeed, size, cap) {
+  const played = new Set(built.totals.keys());
+  const seen = new Set();
+  const pool = [];
+  for (const [mbid, artist] of libRows) {
+    if (!mbid || played.has(mbid) || seen.has(mbid)) continue;
+    seen.add(mbid);
+    pool.push({ mbid, artist: artist || "" });
+  }
+  pool.sort((a, b) => {
+    const ka = fnv32(`neverplayed|${daySeed}|${a.mbid}`);
+    const kb = fnv32(`neverplayed|${daySeed}|${b.mbid}`);
+    return (ka - kb) || String(a.mbid).localeCompare(String(b.mbid));
+  });
+  return takeInOrder(pool, size, cap);
+}
+
+// A queue query with the verified row shape. limit/offset are numbers
+// (trackQueueInput rejects strings); extra params filter server-side.
+async function queueQuery(api, params, pages = QUEUE_QUERY_MAX_PAGES) {
+  const rows = [];
+  let offset = 0;
+  for (let page = 0; page < pages; page += 1) {
+    let response;
+    try {
+      response = await fetch(`${api.url}/library/tracks/queue`, {
+        method: "POST",
+        headers: { "X-Api-Key": api.key, "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: 100, offset, ...params }),
+      });
+    } catch (error) {
+      return { rows, error: String((error && error.message) || error) };
+    }
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      return { rows, error: `Aurral API answered ${response.status} on /library/tracks/queue${text ? ` (${text.slice(0, 80)})` : ""}` };
+    }
+    let body;
+    try {
+      body = JSON.parse(await response.text());
+    } catch {
+      return { rows, error: "queue response was not JSON" };
+    }
+    const batch = Array.isArray(body.tracks) ? body.tracks : [];
+    for (const row of batch) rows.push(row);
+    if (!body.hasMore || batch.length === 0) break;
+    offset += 100;
+  }
+  return { rows, error: "" };
+}
+
+// Loved Songs: the queue's favorite filter is the star data. navibeat ranks
+// oldest-loved first; queue order is library (id) order ≈ added order, so
+// index 0 is oldest and the score mirrors navibeat's len-i ranking.
+async function buildLoved(api, size, cap) {
+  const { rows, error } = await queueQuery(api, { favorite: true });
+  if (error) return { items: [], error };
+  const items = [];
+  rows.forEach((row, index) => {
+    const mbid = normalizeText(row && row.trackMbid);
+    if (!mbid) return;
+    items.push({ mbid, artist: normalizeText(row && row.artist), score: rows.length - index });
+  });
+  return { items: takeCapped(items, size, cap), error: "" };
+}
+
+// New Music: released order when the server accepts sort=released, library
+// order otherwise (logged, never fatal). navibeat's rule: played tracks go
+// behind unplayed ones. The "added" order navibeat defaults to needs a
+// per-track added date, which no Aurral endpoint exposes — released is the
+// honest substitute.
+async function buildNewMusic(api, built, size, cap) {
+  let { rows, error } = await queueQuery(api, { sort: "released" });
+  if (error) {
+    log(`newmusic: sort=released rejected (${error}); using library order`);
+    const fallback = await queueQuery(api, {});
+    rows = fallback.rows;
+    error = fallback.error;
+  }
+  if (error) return { items: [], error };
+  const played = new Set(built.totals.keys());
+  const unplayed = [];
+  const heard = [];
+  for (const row of rows) {
+    const mbid = normalizeText(row && row.trackMbid);
+    if (!mbid) continue;
+    const item = { mbid, artist: normalizeText(row && row.artist) };
+    (played.has(mbid) ? heard : unplayed).push(item);
+  }
+  return { items: takeInOrder([...unplayed, ...heard], size, cap), error: "" };
+}
+
+// Genre enumeration: the library browse page with kind=genres. Item field
+// names are read defensively — the public page projection is not a frozen
+// contract. Ranking is by library count: navibeat ranks genres by what the
+// user plays, but per-track genre is not exposed to plugins, so taste-
+// ranking is not computable here. Documented deviation.
+async function fetchGenrePage(api) {
+  try {
+    const response = await fetch(`${api.url}/library/?kind=genres&pageSize=100`, {
+      headers: { "X-Api-Key": api.key },
+    });
+    if (!response.ok) return { genres: [], error: `Aurral API answered ${response.status} on /library/ (genres)` };
+    const body = JSON.parse(await response.text());
+    const items = Array.isArray(body && body.items) ? body.items : [];
+    const genres = [];
+    for (const item of items) {
+      const name = normalizeText(item && (item.name ?? item.genre ?? item.label ?? item.key));
+      if (!name) continue;
+      const count = Number(item.count ?? item.tracks ?? item.size ?? item.total) || 0;
+      genres.push({ name, count });
+    }
+    genres.sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name));
+    return { genres, error: "" };
+  } catch (error) {
+    return { genres: [], error: String((error && error.message) || error) };
+  }
+}
+
+async function buildGenreRadio(api, genreName, built, size, cap) {
+  const { rows, error } = await queueQuery(api, { genre: genreName }, 2);
+  if (error) return { items: [], error };
+  const scored = [];
+  for (const row of rows) {
+    const mbid = normalizeText(row && row.trackMbid);
+    if (!mbid) continue;
+    const tot = built.totals.get(mbid);
+    scored.push({ mbid, artist: normalizeText(row && row.artist), score: (tot && tot.count) || 0 });
+  }
+  return { items: takeCapped(scored, size, cap), error: "" };
+}
+
+// Artists by observed plays that own library tracks — the anchor pool for
+// Daily Mix and Artist Radio.
+function topArtists(built, libRows, n) {
+  const plays = new Map();
+  for (const t of histList(built)) {
+    const key = normalizeKey(t.artist);
+    if (!key) continue;
+    plays.set(key, (plays.get(key) || 0) + t.count);
+  }
+  const owned = new Set();
+  for (const row of libRows) {
+    const key = normalizeKey(row[1]);
+    if (key) owned.add(key);
+  }
+  return [...plays.entries()]
+    .filter(([key]) => owned.has(key))
+    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+    .slice(0, n)
+    .map(([key]) => key);
+}
+
+function displayArtist(libRows, artistKey) {
+  for (const row of libRows) {
+    if (normalizeKey(row[1]) === artistKey && normalizeText(row[1])) return normalizeText(row[1]);
+  }
+  return artistKey;
+}
+
+function artistTracks(libRows, artistKey) {
+  const out = [];
+  const seen = new Set();
+  for (const [mbid, artist] of libRows) {
+    if (!mbid || seen.has(mbid) || normalizeKey(artist) !== artistKey) continue;
+    seen.add(mbid);
+    out.push({ mbid, artist: artist || "" });
+  }
+  return out;
+}
+
+function extraSentence(fam, subject) {
+  switch (fam.key) {
+    case "onrepeat":
+      return `What you're playing on repeat right now: high counts, touched within ${ON_REPEAT_WINDOW_DAYS} days.`;
+    case "essentials":
+      return "Your all-time chart: the most played tracks in your listening history.";
+    case "discovery":
+      return `Once yours, now forgotten: played a little, then left alone for ${DISCOVERY_GAP_DAYS}+ days.`;
+    case "loved":
+      return "The songs you starred, oldest love first.";
+    case "newmusic":
+      return "The newest releases in your library, unplayed first.";
+    case "neverplayed":
+      return "Everything in your library you've never played, reshuffled daily.";
+    case "wrapped":
+      return `Your ${subject} in review: the tracks you actually played most this year.`;
+    case "dailymix":
+      return `A daily mix anchored on ${subject}, plus what you actually play. Genre widening needs per-track genre data Aurral does not expose yet.`;
+    case "artistradio":
+      return `Artist Radio: what we own by ${subject}, your plays first.`;
+    case "genreradio":
+      return `Genre Radio for ${subject}: tracks from your library, your plays first.`;
+    default:
+      return "A NaviBeat mix.";
+  }
+}
+
+// -------------------------------------------------------------- generation
+
+function humanSentence(slot, mode, extra) {
+  if (slot === "rediscover") {
+    const span = extra && extra.windowDays ? (extra.windowDays >= 90 ? `${Math.round(extra.windowDays / 30)} months` : `${extra.windowDays} days`) : "";
+    const widened = extra && extra.widened ? " (window widened to fit)" : "";
+    return `The music you play often that you have left alone for ${span || "a long while"}${widened}. Diversity via AudioMuse.`;
+  }
+  if (mode === "affinity") {
+    return `Your ${slot}, built from what you actually play between ${SLOT_RANGES[slot]}. Sonically similar tracks filled in by AudioMuse.`;
+  }
+  return `A popular-and-recent mix until your listening shapes your ${slot}. Sound filled in by AudioMuse.`;
+}
+
+function enabledSlots(settings) {
+  const slots = TIME_SLOTS.filter((slot) => boolOr(settings[`enable${slot[0].toUpperCase()}${slot.slice(1)}`], true));
+  if (boolOr(settings.enableRediscover, true)) slots.push("rediscover");
+  return [...slots, ...extraSlotKeys(settings)];
+}
+
+async function generateSlot(settings, api, state, built, slot, size, cap, username, libMbids = null) {
+  let seeds = [];
+  let mode = "fallback";
+  let extra = null;
+  if (slot === "rediscover") {
+    const rediscovered = selectRediscover(built, numberOr(settings.rediscoverDays, 180), size);
+    seeds = rediscovered.tracks;
+    extra = { windowDays: rediscovered.windowDays, widened: rediscovered.widened };
+    if (seeds.length) mode = "affinity";
+  } else {
+    const affinityReady = built.accepted >= numberOr(settings.minEventsForAffinity, 150);
+    let ranked = affinityReady ? rankBySlot(built, slot, size) : [];
+    mode = "affinity";
+    if (!ranked.length) {
+      // No evidence for this particular slot (or too little history overall):
+      // fill honestly from popular-and-recent picks and say so.
+      ranked = rankFallback(built, size);
+      mode = "fallback";
+    }
+    seeds = ranked;
+  }
+  if (libMbids) {
+    const beforeSeeds = seeds.length;
+    seeds = seeds.filter((t) => libMbids.has(t.mbid));
+    if (seeds.length !== beforeSeeds) log(`${slot}: excluded ${beforeSeeds - seeds.length} seed(s) not in the library`);
+  }
+  if (!seeds.length) {
+    log(`${slot}: no candidates; leaving its playlist alone`);
+    return;
+  }
+  const seedTracks = seeds.slice(0, SEEDS_PER_MIX).map((t) => ({
+    mbid: t.mbid,
+    title: t.title || "",
+    artist: t.artist || "",
+    album: t.album || "",
+  }));
+  const similar = await expandSeeds(settings, seedTracks);
+  let mix = assembleMix(seedTracks, similar, size, cap);
+  mix = padFromTotals(built, mix, size, cap);
+  if (libMbids) {
+    const beforeMix = mix.length;
+    mix = mix.filter((t) => libMbids.has(t.mbid));
+    if (mix.length !== beforeMix) log(`${slot}: excluded ${beforeMix - mix.length} track(s) not resolvable in the library`);
+  }
+  if (!mix.length) {
+    log(`${slot}: selection came up empty; leaving its playlist alone`);
+    return;
+  }
+  const songIds = mix.map((t) => `song:recording:${t.mbid}`);
+  const kind = slot === "rediscover" ? "rediscover" : "timeofday";
+  const name = SLOT_NAMES[slot];
+  const comment = makeDescription(humanSentence(slot, mode, extra), {
+    kind,
+    slot,
+    date: localDate(),
+    mode,
+    count: mix.length,
+  });
+  await writeMix(settings, api, state, { name, kind, slot, comment, songIds, label: slot, mode, username });
+  if (state.lastError && state.lastError.slot === slot) state.lastError = null;
+}
+
+// Shared create/refresh writer for every family: find by name + nb1
+// kind/slot, refresh contents when found, else resilient-create + describe.
+// The caller wraps this in a per-slot try/catch — one bad slot must never
+// abort the rest.
+async function writeMix(settings, api, state, opts) {
+  const { name, kind, slot, comment, songIds, label, mode, username } = opts;
+  const found = await findMix(settings, api, name, kind, slot, username);
+  if (!found.ok) throw new Error(found.error);
+  if (found.collision) log(`${name}: name is taken by a non-mix playlist; creating a separate one`);
+  if (found.playlist) {
+    const updated = await updateMixContents(settings, api, found.playlist, comment, songIds);
+    if (!updated.ok) throw new Error(updated.error);
+    state.slots[label] = { playlistId: found.playlist.id, date: localDate(), mode, count: songIds.length, generatedAt: Date.now() };
+    log(`${label} mix refreshed: ${songIds.length} tracks (${mode})${updated.unchanged ? ", unchanged" : ""}`);
+    return;
+  }
+  const created = await createMixResilient(settings, api, name, songIds, label);
+  if (!created.ok) throw new Error(created.error);
+  const described = await subsonicCall(settings, api, "updatePlaylist", { playlistId: created.id, comment });
+  if (!described.ok) throw new Error(described.error);
+  const count = Math.max(0, songIds.length - (created.excluded || 0));
+  state.slots[label] = { playlistId: created.id, date: localDate(), mode, count, generatedAt: Date.now() };
+  log(`${label} mix created: ${count} tracks (${mode})${created.excluded ? `, ${created.excluded} excluded (not resolvable in the library)` : ""}`);
+}
+
+// The extended families (v0.6.0): navibeat's remaining mix set, each built
+// from the data Aurral actually exposes — the play-history histogram, the
+// library sweep rows, and the queue's favorite/sort/genre filters. Selections
+// are navibeat-faithful (scored + capped, no AudioMuse padding), gated by
+// navibeat's MinMixSize: a thinner selection is not written.
+async function generateExtraSlot(settings, api, state, built, events, libRows, slotKey, size, cap, username, libMbids) {
+  const found = familyForKey(slotKey);
+  if (!found) return;
+  const { fam, n } = found;
+  // Numbered families carry the index in the display name ("Daily Mix 2" is
+  // a stable identity); singles and Wrapped take their own naming below.
+  let name = fam.count ? `${fam.name} ${n}` : fam.name;
+  let kind = fam.kind;
+  let slot = fam.key;
+  let mode = "fallback";
+  let subject = "";
+  let selection = [];
+  let queryError = "";
+
+  if (fam.key === "onrepeat") {
+    selection = buildOnRepeat(built, size, cap);
+  } else if (fam.key === "essentials") {
+    selection = buildEssentials(built, size, cap);
+  } else if (fam.key === "discovery") {
+    selection = buildDiscovery(built, size, cap);
+  } else if (fam.key === "wrapped") {
+    const year = yearInZone(Date.now());
+    selection = buildWrapped(built, events, year, size, cap);
+    slot = String(year);
+    name = `Wrapped ${year}`;
+    mode = "affinity"; // navibeat: built entirely from observed listening
+    subject = String(year);
+  } else if (fam.key === "neverplayed") {
+    selection = buildNeverPlayed(libRows, built, localDate(), size, cap);
+  } else if (fam.key === "loved") {
+    const res = await buildLoved(api, size, cap);
+    selection = res.items;
+    queryError = res.error;
+  } else if (fam.key === "newmusic") {
+    const res = await buildNewMusic(api, built, size, cap);
+    selection = res.items;
+    queryError = res.error;
+  } else if (fam.key === "artistradio" || fam.key === "dailymix") {
+    const anchors = topArtists(built, libRows, fam.count);
+    if (!anchors.length) {
+      log(`${slotKey}: no owned artists with plays yet; not written`);
+      return;
+    }
+    const anchorKey = anchors[(n - 1) % anchors.length];
+    subject = displayArtist(libRows, anchorKey);
+    const tracks = artistTracks(libRows, anchorKey);
+    const scored = tracks.map((t) => {
+      const tot = built.totals.get(t.mbid);
+      return { ...t, score: ((tot && tot.count) || 0) + (fam.key === "dailymix" ? 20 : 0) };
+    });
+    if (fam.key === "artistradio") {
+      // Single-artist shelf: the artist cap would throttle the subject.
+      selection = takeCapped(scored, size, 0);
+    } else {
+      // navibeat widens daily mixes via shared genres; per-track genre is
+      // not exposed to plugins, so this is the anchor plus popular-and-
+      // recent padding — the sentence says so.
+      selection = padFromTotals(built, takeCapped(scored, size, 0), size, cap);
+    }
+  } else if (fam.key === "genreradio") {
+    const page = await fetchGenrePage(api);
+    if (page.error) {
+      log(`${slotKey}: ${page.error}; leaving its playlist alone`);
+      return;
+    }
+    if (n > page.genres.length) {
+      log(`${slotKey}: only ${page.genres.length} genre(s) in the library; not written`);
+      return;
+    }
+    subject = page.genres[n - 1].name;
+    const res = await buildGenreRadio(api, subject, built, size, cap);
+    selection = res.items;
+    queryError = res.error;
+  }
+
+  if (queryError) {
+    log(`${slotKey}: ${queryError}; leaving its playlist alone`);
+    return;
+  }
+  if (libMbids) {
+    const before = selection.length;
+    selection = selection.filter((t) => libMbids.has(t.mbid));
+    if (selection.length !== before) log(`${slotKey}: excluded ${before - selection.length} track(s) not in the library`);
+  }
+  const minSize = Math.min(MIN_MIX_SIZE, size);
+  if (selection.length < minSize) {
+    log(`${slotKey}: selection of ${selection.length} is below the minimum mix size (${minSize}); not written`);
+    return;
+  }
+  const songIds = selection.map((t) => `song:recording:${t.mbid}`);
+  const comment = makeDescription(extraSentence(fam, subject), { kind, slot, date: localDate(), mode, count: selection.length });
+  await writeMix(settings, api, state, { name, kind, slot, comment, songIds, label: slotKey, mode, username });
+  if (state.lastError && state.lastError.slot === slotKey) state.lastError = null;
+}
+
+async function generateDue(settings, api, state, username, { forceSlots = null, force = false, dataFolder = "" } = {}) {
+  const size = Math.max(5, numberOr(settings.mixSize, 30));
+  const cap = Math.max(1, numberOr(settings.maxPerArtist, 3));
+  const enabled = new Set(forceSlots || enabledSlots(settings));
+  const today = localDate();
+
+  // Cheap pass first: an idle tick must not page through the whole history.
+  // A slot is due when its date is not today, when forced, or when its
+  // playlist is gone from the server (deleted by hand — state alone would
+  // happily skip it until tomorrow).
+  let knownIds = null;
+  if (!force) {
+    const listed = await subsonicCall(settings, api, "getPlaylists");
+    if (listed.ok) {
+      knownIds = new Set(
+        playlistArray(listed.data.playlists && listed.data.playlists.playlist)
+          .filter((pl) => !normalizeKey(username) || normalizeKey(pl && pl.owner) === normalizeKey(username))
+          .map((pl) => normPid(pl && pl.id)),
+      );
+    }
+  }
+  const due = [];
+  for (const slot of allSlotKeys(settings)) {
+    if (!enabled.has(slot)) continue;
+    if (force) { due.push(slot); continue; }
+    const existing = state.slots[slot];
+    if (existing && existing.playlistId && existing.date === today) {
+      if (!knownIds || knownIds.has(normPid(existing.playlistId))) continue;
+      log(`${slot}: playlist is gone from the server; recreating`);
+    }
+    due.push(slot);
+  }
+  if (!due.length) return;
+
+  const userKey = normalizeText(settings.aurralApiKey);
+  const history = await loadHistory(api, Math.max(1, numberOr(settings.historyDays, 180)), userKey);
+  const built = buildHistogram(history.events);
+  state.history = { events: built.accepted, skippedNoMbid: built.skippedNoMbid, pages: history.pages, at: Date.now() };
+  if (built.skippedNoMbid) log(`history: ${built.skippedNoMbid} events skipped (no recording MBID)`);
+  const lib = dataFolder ? await loadLibraryMbids(api, dataFolder) : { mbids: null, rows: [], error: "" };
+  const libMbids = lib.mbids;
+  const libRows = lib.rows || [];
+  // Record the filter state so Test can report whether the resolvability
+  // filter was actually active when the slots last ran (and why not, if not).
+  state.libraryFilter = libMbids
+    ? { on: true, count: libMbids.size, at: Date.now() }
+    : { on: false, error: lib.error, at: Date.now() };
+  if (due.length) log(`tick: ${due.length} of ${allSlotKeys(settings).length} enabled slot(s) due`);
+  for (const slot of due) {
+    try {
+      if (CORE_SLOTS.includes(slot)) {
+        await generateSlot(settings, api, state, built, slot, size, cap, username, libMbids);
+      } else {
+        await generateExtraSlot(settings, api, state, built, history.events, libRows, slot, size, cap, username, libMbids);
+      }
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      log(`${slot}: generation failed: ${message}`);
+      // One bad slot must not abort the rest: Aurral's createSubsonicPlaylist
+      // is all-or-nothing — a single unresolvable song id fails the whole call
+      // and deletes the playlist it just made.
+      state.lastError = { slot, message, at: Date.now() };
+    }
+  }
+}
+
+// ----------------------------------------------------------------- exports
+
+export default {
+  async test(input) {
+    const { settings, api, dataFolder } = input;
+    const base = normalizeText(settings.audioMuseUrl).replace(/\/+$/, "");
+    if (!base) throw new Error("AudioMuse URL is not set.");
+
+    const health = await amCall(settings, "/api/health", {}, { timeoutMs: 8000 });
+    if (health.status !== 200) {
+      throw new Error(`AudioMuse at ${base} did not answer /api/health (${health.status || health.error}).`);
+    }
+    let message = `AudioMuse reachable at ${base}.`;
+
+    const servers = await amCall(settings, "/api/servers", {}, { timeoutMs: 8000 });
+    if (servers.status === 401 || servers.status === 403) {
+      throw new Error("AudioMuse rejected the API token. Set one under Administration > Setup Wizard > Authentication.");
+    }
+    if (servers.status === 200) {
+      const list = playlistArray(servers.data && servers.data.servers);
+      const names = list.map((s) => normalizeText(s && s.name)).filter(Boolean);
+      if (names.length) message += ` Music servers: ${names.join(", ")}.`;
+      const wanted = normalizeText(settings.serverName);
+      if (wanted && names.length && !names.includes(wanted)) {
+        throw new Error(`No AudioMuse server named "${wanted}" (known: ${names.join(", ")}).`);
+      }
+    }
+
+    const username = usernameOf(settings);
+    const listed = await subsonicCall(settings, api, "getPlaylists", {}, { timeoutMs: 8000 });
+    if (!listed.ok) {
+      const hint = /protocol version/i.test(listed.error || "")
+        ? "Protocol version mismatch — unexpected; report this."
+        : "Check the Subsonic username and password in plugin settings.";
+      throw new Error(`${listed.error}. ${hint}`);
+    }
+    const visible = playlistArray(listed.data.playlists && listed.data.playlists.playlist);
+    message += ` Aurral Subsonic OK as ${username} (${visible.length} playlists visible).`;
+
+    const history = await aurralGet(api, "/play-events", { limit: 1, offset: 0 }, normalizeText(settings.aurralApiKey));
+    if (!history.ok) throw new Error(`Play history unavailable (${history.error}). The API key must be your own account's key, so the history the mixes learn from is yours.`);
+    message += " Play history reachable.";
+
+    const state = await loadState(dataFolder);
+    // The slot line must stay small even with 23 enabled slots: a generated
+    // count plus a truncated not-yet list. Per-slot detail lives in state
+    // and the docker logs.
+    const slotKeys = enabledSlots(settings);
+    let generatedCount = 0;
+    const notYet = [];
+    for (const key of slotKeys) {
+      const entry = state.slots[key];
+      if (entry && entry.playlistId) generatedCount += 1;
+      else notYet.push(key);
+    }
+    const notYetText = notYet.length > 6
+      ? `${notYet.slice(0, 6).join(", ")} +${notYet.length - 6} more`
+      : notYet.join(", ");
+    // Aurral validates the test result against messageResult (pluginService.ts):
+    // message must be <= 500 chars. Pack the diagnostic tail by priority into
+    // what the fixed head leaves, then hard-cap so Test can never be rejected.
+    let filterLine = "";
+    if (state.libraryFilter && state.libraryFilter.on) {
+      filterLine = ` Library filter: ${state.libraryFilter.count} MBIDs${state.libraryFilter.at ? ` (${agoText(Date.now() - state.libraryFilter.at)} ago)` : ""}.`;
+    } else if (state.libraryFilter) {
+      filterLine = ` Library filter: OFF${state.libraryFilter.error ? ` (${truncateText(state.libraryFilter.error, 50)})` : ""}${state.libraryFilter.at ? ` (${agoText(Date.now() - state.libraryFilter.at)} ago)` : ""}.`;
+    }
+    const parts = [
+      [1, notYet.length
+        ? ` Slots: ${generatedCount}/${slotKeys.length} generated; not yet: ${notYetText}.`
+        : ` Slots: ${generatedCount}/${slotKeys.length} generated.`],
+      [1, state.lastError ? ` Last slot error${state.lastError.at ? ` (${agoText(Date.now() - state.lastError.at)} ago)` : ""}: ${state.lastError.slot}: ${truncateText(state.lastError.message, 80)}.` : ""],
+      [1, filterLine],
+      [2, state.control && state.control.playlistId ? " Control playlist exists (NaviBeat re-roll works)." : ""],
+      [3, state.history ? ` Last history read: ${state.history.events} plays, ${state.history.skippedNoMbid} skipped without MBID.` : ""],
+    ];
+    let out = message;
+    for (const [prio, text] of parts) {
+      if (!text) continue;
+      if (out.length + text.length > 480 && prio > 1) continue;
+      out += text;
+    }
+    if (out.length > 495) out = `${out.slice(0, 492)}...`;
+    return { message: out };
+  },
+
+  async scheduled(input) {
+    const { settings, api, dataFolder } = input;
+    const state = await loadState(dataFolder);
+    activeZone = zoneFormatter(normalizeText(settings.timeZone));
+
+    // One identity for the whole tick: playlist writes authenticate with the
+    // configured Subsonic credentials, and every ownership check compares
+    // against that username. Play history uses the personal API key.
+    const username = usernameOf(settings);
+
+    // Mailbox first: a re-roll command forces regeneration, and the
+    // same-day check below then sees today's date and skips.
+    try {
+      const control = await ensureControl(settings, api, state, username);
+      if (control.ok && control.playlist) {
+        await pollMailbox(settings, api, control.playlist, async (slots) => {
+          await generateDue(settings, api, state, username, { forceSlots: slots, force: true, dataFolder });
+          await saveState(dataFolder, state);
+        });
+      }
+    } catch (error) {
+      log(`mailbox pass failed: ${String((error && error.message) || error)}`);
+    }
+
+    try {
+      await generateDue(settings, api, state, username, { dataFolder });
+    } catch (error) {
+      log(`generation pass failed: ${String((error && error.message) || error)}`);
+    }
+    await saveState(dataFolder, state);
+  },
+};
