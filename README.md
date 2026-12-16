@@ -1,3 +1,13 @@
+> **MOVED — this repository is archived.**
+> The plugin continues as **[audiomuse-aurral](https://github.com/ggrensteiner/audiomuse-aurral)**
+> (v1.0.0, plugin id `audiomuse-aurral`). The successor is mostly functional
+> today on stock Aurral builds — scheduled mixes, song radio, and the NaviBeat
+> control mailbox all work without any pending upstream PR; only the
+> flow-source share ("pluginization of the flows") waits on
+> [lklynet/aurral#2948](https://github.com/lklynet/aurral/pull/2948).
+> Upgrade steps (settings re-entry, playlist adoption, cold caches) are in the
+> new repository's README under "Upgrading from navibeat-audiomuse-mixes".
+
 # NaviBeat AudioMuse Mixes — for Aurral
 
 Scheduled, NaviBeat-compatible playlists generated from your listening history
